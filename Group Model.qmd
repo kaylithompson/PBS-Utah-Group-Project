@@ -1,0 +1,2548 @@
+---
+title: "PBS Utah Donor Group Model"
+author: "Kayli Thompson and Jose Reyes Navarro"
+format:
+  html:
+    toc: true
+    anchor-sections: false
+    embed-resources: true
+execute:
+  echo: true
+  warning: false
+  message: false
+params:
+  output_dir: "outputs"
+---
+
+## Introduction
+
+This notebook addresses a donor analytics problem for PBS Utah: identify which constituents are most likely to give at least $1,200 in the next fiscal year and estimate likely giving ranges for those probable donors. The business objective is to support more efficient solicitation planning by combining giving history, campaign interactions, cultivation activity, and passport engagement.
+
+The analytic problem has two parts. First, a supervised classification step estimates the probability a constituent-year will become a $1,200+ donor in the following year. Second, for likely positive cases, a multiclass model estimates the most probable next-year gift band. In parallel, an unsupervised 5-profile segmentation model (k-means) is included to support donor profiling.
+The purpose of this notebook is to provide a reproducible workflow from data ingestion and normalization through model comparison, model selection, and interpretation-ready output for decision use.
+
+The core datasets for this EDA are read directly from GitHub so the notebook is reproducible without local files.
+
+::: {.callout-important}
+## The data are synthetic
+
+All data in this notebook are synthetic. None of the numbers, patterns, or donor profiles are facts about PBS Utah donors, and the results should not be read as findings about real giving behavior. The contribution here is the method: how the outcome is defined, how leakage is avoided, how a model is compared with a benchmark a fundraiser could use, and how ranking by expected giving is combined with donor profiles. Some patterns in these data appear to come from how they were generated (for example, a large share of next-year major donors gave exactly $600 the year before), so the method is what would carry over to real data.
+:::
+
+## Data sourcing and initial audit
+
+```{r}
+suppressPackageStartupMessages({
+  library(tibble)
+  library(dplyr)
+  library(tidyr)
+  library(stringr)
+  library(readr)
+  library(lubridate)
+  library(ggplot2)
+  library(scales)
+})
+```
+
+```{r}
+source_urls <- list(
+  constituents_w_memberships =
+    "https://raw.githubusercontent.com/jefftwebb/donor_prediction_capstone_project/main/tables/constituents_w_memberships.csv",
+  unite_payments =
+    "https://raw.githubusercontent.com/jefftwebb/donor_prediction_capstone_project/main/tables/unite_payments.csv",
+  team_approach_legacy_payments =
+    "https://raw.githubusercontent.com/jefftwebb/donor_prediction_capstone_project/main/tables/team_approach_legacy_payments.csv",
+  passport_viewing =
+    "https://raw.githubusercontent.com/jefftwebb/donor_prediction_capstone_project/main/tables/passport_viewing.csv",
+  cultivation =
+    "https://raw.githubusercontent.com/jefftwebb/donor_prediction_capstone_project/main/tables/cultivation.csv",
+  campaign_codes =
+    "https://raw.githubusercontent.com/jefftwebb/donor_prediction_capstone_project/main/tables/campaign_codes.csv",
+  campaign_members =
+    "https://raw.githubusercontent.com/jefftwebb/donor_prediction_capstone_project/main/tables/campaign_members.csv",
+  soft_credits =
+    "https://raw.githubusercontent.com/jefftwebb/donor_prediction_capstone_project/main/tables/soft_credits.csv"
+)
+
+source_urls
+```
+
+### Validate URLs
+
+The GitHub CSVs for this project are LFS-backed, so we use the GitHub media endpoint as a fallback. This code checks whether a URL resolves and returns a usable first line.
+
+```{r}
+resolve_csv_url <- function(path) {
+  raw_url <- paste0(
+    "https://raw.githubusercontent.com/jefftwebb/donor_prediction_capstone_project/main/",
+    path
+  )
+  media_url <- paste0(
+    "https://media.githubusercontent.com/media/jefftwebb/donor_prediction_capstone_project/main/",
+    path
+  )
+
+  raw_ok <- tryCatch({
+    hdr <- read_lines(raw_url, n_max = 1)
+    length(hdr) > 0 && !grepl("^version https://git-lfs.github.com/spec/v1$", hdr[1])
+  }, error = function(e) FALSE)
+
+  if (raw_ok) return(raw_url)
+
+  media_ok <- tryCatch({
+    hdr <- read_lines(media_url, n_max = 1)
+    length(hdr) > 0 && !grepl("^version https://git-lfs.github.com/spec/v1$", hdr[1])
+  }, error = function(e) FALSE)
+
+  if (media_ok) return(media_url)
+
+  NA_character_
+}
+
+fiscal_year_july <- function(date_vec) {
+  ifelse(
+    month(date_vec) >= 7,
+    year(date_vec) + 1L,
+    year(date_vec)
+  )
+}
+```
+
+### Load datasets
+
+```{r}
+# Map each dataset name to the path on GitHub
+paths <- list(
+  constituents_w_memberships = "tables/constituents_w_memberships.csv",
+  unite_payments = "tables/unite_payments.csv",
+  team_approach_legacy_payments = "tables/team_approach_legacy_payments.csv",
+  passport_viewing = "tables/passport_viewing.csv",
+  cultivation = "tables/cultivation.csv",
+  campaign_codes = "tables/campaign_codes.csv",
+  campaign_members = "tables/campaign_members.csv",
+  soft_credits = "tables/soft_credits.csv"
+)
+
+resolved_urls <- tibble(
+  dataset = names(paths),
+  path = unlist(paths),
+  url = sapply(unlist(paths), resolve_csv_url)
+)
+
+resolved_urls
+```
+
+```{r}
+# Read the datasets that resolved successfully
+read_dataset <- function(dataset_name) {
+  url <- resolved_urls$url[resolved_urls$dataset == dataset_name]
+  if (is.na(url) || length(url) == 0) {
+    stop(paste("No valid URL found for:", dataset_name))
+  }
+  read_csv(url, show_col_types = FALSE)
+}
+
+constituents_w_memberships <- read_dataset("constituents_w_memberships")
+unite_payments <- read_dataset("unite_payments")
+team_approach_legacy_payments <- read_dataset("team_approach_legacy_payments")
+passport_viewing <- read_dataset("passport_viewing")
+cultivation <- read_dataset("cultivation")
+campaign_codes <- read_dataset("campaign_codes")
+campaign_members <- read_dataset("campaign_members")
+soft_credits <- read_dataset("soft_credits")
+```
+
+### Audit: row counts and column counts
+
+```{r}
+# Now checking general structure of each dataset
+required_datasets <- c(
+  "constituents_w_memberships",
+  "unite_payments",
+  "team_approach_legacy_payments",
+  "passport_viewing",
+  "cultivation",
+  "campaign_codes",
+  "campaign_members",
+  "soft_credits"
+)
+
+if (!all(vapply(required_datasets, exists, logical(1), inherits = FALSE))) {
+  if (!exists("resolved_urls", inherits = FALSE)) {
+    paths <- list(
+      constituents_w_memberships = "tables/constituents_w_memberships.csv",
+      unite_payments = "tables/unite_payments.csv",
+      team_approach_legacy_payments = "tables/team_approach_legacy_payments.csv",
+      passport_viewing = "tables/passport_viewing.csv",
+      cultivation = "tables/cultivation.csv",
+      campaign_codes = "tables/campaign_codes.csv",
+      campaign_members = "tables/campaign_members.csv",
+      soft_credits = "tables/soft_credits.csv"
+    )
+
+    resolved_urls <- tibble(
+      dataset = names(paths),
+      path = unlist(paths),
+      url = sapply(unlist(paths), resolve_csv_url)
+    )
+  }
+
+  read_dataset <- function(dataset_name) {
+    url <- resolved_urls$url[resolved_urls$dataset == dataset_name]
+    if (is.na(url) || length(url) == 0) {
+      stop(paste("No valid URL found for:", dataset_name))
+    }
+    read_csv(url, show_col_types = FALSE)
+  }
+
+  for (nm in required_datasets) {
+    if (!exists(nm, inherits = FALSE)) {
+      assign(nm, read_dataset(nm), envir = .GlobalEnv)
+    }
+  }
+}
+
+dataset_metadata <- tibble(
+  dataset = c(
+    "constituents_w_memberships",
+    "unite_payments",
+    "team_approach_legacy_payments",
+    "passport_viewing",
+    "cultivation",
+    "campaign_codes",
+    "campaign_members",
+    "soft_credits"
+  ),
+  n_rows = c(
+    nrow(constituents_w_memberships),
+    nrow(unite_payments),
+    nrow(team_approach_legacy_payments),
+    nrow(passport_viewing),
+    nrow(cultivation),
+    nrow(campaign_codes),
+    nrow(campaign_members),
+    nrow(soft_credits)
+  ),
+  n_cols = c(
+    ncol(constituents_w_memberships),
+    ncol(unite_payments),
+    ncol(team_approach_legacy_payments),
+    ncol(passport_viewing),
+    ncol(cultivation),
+    ncol(campaign_codes),
+    ncol(campaign_members),
+    ncol(soft_credits)
+  )
+)
+
+dataset_metadata
+```
+
+### Audit: duplicate key checks
+
+This is a quick check for obvious primary-key problems. The exact “key” column depends on the file.
+
+```{r}
+key_checks <- tibble(
+  dataset = c(
+    "constituents_w_memberships",
+    "unite_payments",
+    "team_approach_legacy_payments",
+    "passport_viewing",
+    "campaign_codes",
+    "cultivation",
+    "campaign_members",
+    "soft_credits"
+  ),
+  key_col = c(
+    "Constituent ID",
+    "payment_id",
+    "ta_account_id",
+    "constituent_id + fiscal_year + genre",
+    "Marketing Code",
+    NA_character_,
+    NA_character_,
+    "Credit ID"
+  ),
+  duplicate_key_rows = c(
+    sum(duplicated(constituents_w_memberships$`Constituent ID`)),
+    sum(duplicated(unite_payments$payment_id)),
+    sum(duplicated(team_approach_legacy_payments$ta_account_id)),
+    sum(duplicated(passport_viewing[c("constituent_id", "fiscal_year", "genre")])),
+    sum(duplicated(campaign_codes$`Marketing Code`)),
+    NA_integer_,
+    NA_integer_,
+    sum(duplicated(soft_credits$`Credit ID`))
+  )
+)
+
+key_checks
+```
+
+### Audit: missing values by file
+
+```{r}
+missing_summary <- bind_rows(lapply(list(
+  constituents_w_memberships = constituents_w_memberships,
+  unite_payments = unite_payments,
+  team_approach_legacy_payments = team_approach_legacy_payments,
+  passport_viewing = passport_viewing,
+  cultivation = cultivation,
+  campaign_codes = campaign_codes,
+  campaign_members = campaign_members,
+  soft_credits = soft_credits
+), function(df) {
+  tibble(
+    dataset = deparse(substitute(df)),
+    column = names(df),
+    missing_n = sapply(df, function(x) sum(is.na(x))),
+    missing_pct = sapply(df, function(x) mean(is.na(x)))
+  )
+})) |>
+  filter(missing_n > 0) |>
+  arrange(dataset, desc(missing_pct))
+
+missing_summary
+```
+
+The missing-value audit shows that NA values are concentrated in a small set of columns rather than being uniformly distributed across all files. 
+
+* In `constituents_w_memberships`, the UofU-related fields `UofU Degree Info`, `Latest UofU Degree Year`, and `UofU Employment Status` are entirely missing in this extract, so they should be treated as unavailable rather than partially observed features. 
+* In `team_approach_legacy_payments`, several descriptive fields are also fully missing, including `source_description`, `county`, `program`, and the premium fields `premium_1_code`, `premium_1_name`, `premium_2_code`, `premium_2_name`, `premium_3_code`, and `premium_3_name`; these are therefore poor candidates for downstream analysis without outside documentation or replacement data. 
+* In `campaign_codes`, `Campaign Description` is fully missing, so it does not add usable explanatory detail beyond the other campaign lookup fields. 
+* In `campaign_members`, the response metadata fields `response_type` and `responded_date` have substantial missingness, which supports emphasizing higher-level indicators such as whether a response occurred rather than relying heavily on the more detailed response descriptors.
+
+### Audit: blanks and whitespace-only strings
+
+```{r}
+blank_summary <- bind_rows(lapply(list(
+  constituents_w_memberships = constituents_w_memberships,
+  unite_payments = unite_payments,
+  team_approach_legacy_payments = team_approach_legacy_payments,
+  passport_viewing = passport_viewing,
+  cultivation = cultivation,
+  campaign_codes = campaign_codes,
+  campaign_members = campaign_members,
+  soft_credits = soft_credits
+), function(df) {
+  chr_cols <- names(df)[sapply(df, is.character)]
+  if (length(chr_cols) == 0) return(tibble())
+
+  tibble(
+    dataset = deparse(substitute(df)),
+    column = chr_cols,
+    blank_n = sapply(df[chr_cols], function(x) sum(str_trim(x) == "", na.rm = TRUE)),
+    whitespace_n = sapply(df[chr_cols], function(x) sum(str_detect(x, "^\\s+$"), na.rm = TRUE))
+  )
+})) |>
+  filter(blank_n > 0 | whitespace_n > 0) |>
+  arrange(dataset, desc(blank_n))
+
+blank_summary
+```
+
+The blank-string audit did not identify any character columns with notable counts of empty strings or whitespace-only entries. That suggests text missingness is being represented primarily with proper `NA` values instead of `""` placeholders, which simplifies later cleaning because no broad blank-to-NA recoding step appears necessary.
+
+### Quick previews
+
+```{r}
+constituents_w_memberships |> head()
+unite_payments |> head()
+team_approach_legacy_payments |> head()
+passport_viewing |> head()
+cultivation |> head()
+campaign_codes |> head()
+campaign_members |> head()
+soft_credits |> head()
+```
+
+### Data Description
+
+- `constituents_w_memberships` is the main constituent profile table.
+- `unite_payments` is the cleanest donation transaction table and is the benchmark format for this EDA.
+- `team_approach_legacy_payments` contains historical donation records and multiple potential constituent matches, so it will require careful cleaning and expansion before joining.
+- `passport_viewing` is movie/show-level viewing behavior and should be aggregated before joining to donor-level analytics.
+- `campaign_codes` is a lookup table for campaign metadata; it should be used to enrich donation data rather than treated as a transaction table.
+- `campaign_members` contains campaign response history; `responded_date` may not be reliable and should be used cautiously.
+- `cultivation` appears to be a portfolio/experimentation table with treatment assignment flags and adoption status.
+- `soft_credits` records donor attribution credits for gifts made by or on behalf of an entity constituent (e.g., donor advised fund) and should be included in the normalized payment/attribution base.
+
+## Clean and normalize the payment and attribution tables
+
+This section builds the main payment base by combining:
+
+- Unite payments
+- Team Approach legacy payments expanded to one row per non-null constituent match
+- soft credits after removing orphan recipients without a constituent match
+
+The objective is a single long-form donor-payment table where each row represents a payment or attribution event tied to a constituent, not a household record.
+
+The raw GitHub URLs in this project are LFS-backed, so the resolver from the data-sourcing section is used here to avoid reading the pointer files instead of the CSVs themselves.
+
+### Clean and standardize the Unite payment table
+
+```{r}
+unite_clean <- unite_payments |>
+  mutate(
+    source_table = "unite",
+    source_payment_id = as.character(payment_id),
+    constituent_id = as.character(donor_id),
+    payment_date = as.Date(credit_date),
+    payment_amount = as.numeric(payment_amount),
+    payment_type = case_when(
+      tolower(trimws(tender_type)) %in% c("check", "money order") ~ "Check",
+      tolower(trimws(tender_type)) %in% c("credit card", "charge card") ~ "Credit Card",
+      tolower(trimws(tender_type)) == "eft" ~ "EFT",
+      tolower(trimws(tender_type)) == "payroll deduction" ~ "Payroll Deduction",
+      tolower(trimws(tender_type)) == "cash" ~ "Cash",
+      tolower(trimws(tender_type)) == "wire" ~ "Wire",
+      tolower(trimws(tender_type)) == "stock gift" ~ "Stock",
+      tolower(trimws(tender_type)) == "synthetic" ~ "Unknown",
+      TRUE ~ "Unknown"
+    ),
+    gift_kind = case_when(
+      tolower(trimws(pledge_gift_type)) %in% c("recurring", "sustaining") ~ "Recurring",
+      tolower(trimws(pledge_gift_type)) == "installment" ~ "Standard",
+      tolower(trimws(pledge_gift_type)) == "outright" ~ "Outright",
+      tolower(trimws(pledge_gift_type)) == "payroll" ~ "Payroll",
+      TRUE ~ NA_character_
+    ),
+    gift_type = case_when(
+      tolower(trimws(gift_type)) %in% c("new", "new sustainer") ~ "New",
+      tolower(trimws(gift_type)) %in% c("renew", "renewal") ~ "Renew",
+      tolower(trimws(gift_type)) %in% c("upgrade", "upgrade/reset") ~ "Upgrade",
+      tolower(trimws(gift_type)) %in% c("additional", "additional gift") ~ "Additional",
+      tolower(trimws(gift_type)) == "rejoin" ~ "Rejoin",
+      tolower(trimws(gift_type)) == "downgrade" ~ "Downgrade",
+      tolower(trimws(gift_type)) == "unhandled" ~ "Unhandled",
+      TRUE ~ NA_character_
+    ),
+    marketing_code = trimws(marketing_code),
+    campaign_name = case_when(
+      !is.na(campaign_name) & trimws(campaign_name) != "" ~ trimws(campaign_name),
+      TRUE ~ NA_character_
+    ),
+    source_description = as.character(campaign_name),
+    designation_detail_id = as.character(designation_detail_id),
+    opportunity_id = as.character(opportunity_id),
+    payment_frequency = as.character(payment_frequency),
+    donor_id = as.character(donor_id),
+    fiscal_year = fiscal_year_july(payment_date),
+    is_soft_credit = FALSE,
+    is_team_approach = FALSE,
+    is_unite = TRUE,
+    constituent_slot = NA_integer_
+  ) |>
+  select(
+    source_table,
+    source_payment_id,
+    constituent_id,
+    constituent_slot,
+    payment_date,
+    fiscal_year,
+    payment_amount,
+    payment_type,
+    gift_kind,
+    gift_type,
+    marketing_code,
+    campaign_name,
+    source_description,
+    designation_detail_id,
+    opportunity_id,
+    payment_frequency,
+    donor_id,
+    is_soft_credit,
+    is_team_approach,
+    is_unite
+  )
+
+unite_clean |> head()
+```
+
+### Clean and expand the Team Approach legacy table
+
+Team Approach records are household-level and may have multiple possible constituent matches, so we expand them to one row per non-null constituent ID rather than collapsing to a single donor.
+
+```{r}
+team_expanded <- team_approach_legacy_payments |>
+  mutate(
+    across(c(
+      constituent_id_1,
+      constituent_id_2,
+      constituent_id_3,
+      constituent_id_4,
+      constituent_id_5,
+      constituent_id_6,
+      constituent_id_7
+    ), ~ as.character(.x))
+  ) |>
+  pivot_longer(
+    cols = starts_with("constituent_id_"),
+    names_to = "constituent_slot_raw",
+    names_pattern = "constituent_id_(\\d+)",
+    values_to = "constituent_id",
+    values_drop_na = TRUE
+  ) |>
+  mutate(
+    constituent_slot = as.integer(constituent_slot_raw),
+    source_table = "team_approach",
+    source_payment_id = as.character(ta_account_id),
+    payment_date = as.Date(gift_date),
+    payment_amount = as.numeric(payment_amount),
+    payment_type = case_when(
+      tolower(trimws(payment_method)) %in% c("charge card", "credit card") ~ "Credit Card",
+      tolower(trimws(payment_method)) == "payroll deduct" ~ "Payroll Deduction",
+      tolower(trimws(payment_method)) == "check" ~ "Check",
+      tolower(trimws(payment_method)) == "cash" ~ "Cash",
+      tolower(trimws(payment_method)) == "eft" ~ "EFT",
+      tolower(trimws(payment_method)) == "stock" ~ "Stock",
+      tolower(trimws(payment_method)) == "money order" ~ "Check",
+      TRUE ~ "Unknown"
+    ),
+    gift_kind = case_when(
+      tolower(trimws(gift_kind)) == "sustaining" ~ "Recurring",
+      tolower(trimws(gift_kind)) == "installment" ~ "Standard",
+      tolower(trimws(gift_kind)) == "one-time" ~ "Outright",
+      TRUE ~ gift_kind
+    ),
+    gift_type = case_when(
+      tolower(trimws(gift_type)) %in% c("new", "new sustainer") ~ "New",
+      tolower(trimws(gift_type)) %in% c("renew", "renewal") ~ "Renew",
+      tolower(trimws(gift_type)) %in% c("upgrade", "upgrade/reset") ~ "Upgrade",
+      tolower(trimws(gift_type)) %in% c("additional", "additional gift") ~ "Additional",
+      tolower(trimws(gift_type)) == "rejoin" ~ "Rejoin",
+      tolower(trimws(gift_type)) == "third-party" ~ "Third-Party",
+      TRUE ~ NA_character_
+    ),
+    marketing_code = trimws(source_code),
+    campaign_name = case_when(
+      !is.na(source_description) & trimws(source_description) != "" ~ trimws(source_description),
+      TRUE ~ NA_character_
+    ),
+    source_description = as.character(source_description),
+    designation_detail_id = NA_character_,
+    opportunity_id = NA_character_,
+    payment_frequency = NA_character_,
+    donor_id = constituent_id,
+    fiscal_year = fiscal_year_july(payment_date),
+    is_soft_credit = FALSE,
+    is_team_approach = TRUE,
+    is_unite = FALSE
+  ) |>
+  select(
+    source_table,
+    source_payment_id,
+    constituent_id,
+    constituent_slot,
+    payment_date,
+    fiscal_year,
+    payment_amount,
+    payment_type,
+    gift_kind,
+    gift_type,
+    marketing_code,
+    campaign_name,
+    source_description,
+    designation_detail_id,
+    opportunity_id,
+    payment_frequency,
+    donor_id,
+    is_soft_credit,
+    is_team_approach,
+    is_unite
+  )
+
+team_expanded |> head()
+```
+
+### Clean the soft-credit table and remove orphan recipients
+
+The project documentation states that some soft-credit rows have no valid matching constituent and carry the synthetic ID `SYN-ORPHAN`. Those rows are not useful for the donor analysis and should be removed here.
+
+```{r}
+soft_credits_clean <- soft_credits |>
+  rename(
+    soft_credit_id = `Credit ID`,
+    designation_detail_id = `Designation Detail ID`,
+    soft_credit_constituent_id = `Soft Credit Constituent ID`,
+    hard_credit_org_id = `Hard Credit Org ID`,
+    hard_credit_org_type = `Hard Credit Org Type`,
+    credit_gift_type = `Credit Gift Type`,
+    payment_amount = `Credit Amount`,
+    payment_date = `Credit Date`,
+    credit_type = `Credit Type`
+  ) |>
+  filter(
+    !is.na(soft_credit_constituent_id),
+    !str_detect(soft_credit_constituent_id, "SYN-ORPHAN")
+  ) |>
+  distinct() |>
+  mutate(
+    source_table = "soft_credit",
+    source_payment_id = as.character(soft_credit_id),
+    constituent_id = as.character(soft_credit_constituent_id),
+    constituent_slot = NA_integer_,
+    payment_date = as.Date(payment_date),
+    payment_amount = as.numeric(payment_amount),
+    payment_type = case_when(
+      tolower(trimws(credit_type)) %in% c("cash", "hard credit", "soft") ~ "Cash",
+      tolower(trimws(credit_type)) == "check" ~ "Check",
+      tolower(trimws(credit_type)) == "credit card" ~ "Credit Card",
+      TRUE ~ "Unknown"
+    ),
+    gift_kind = case_when(
+      tolower(trimws(credit_gift_type)) %in% c("recurring", "sustaining") ~ "Recurring",
+      tolower(trimws(credit_gift_type)) == "installment" ~ "Standard",
+      TRUE ~ NA_character_
+    ),
+    gift_type = case_when(
+      tolower(trimws(credit_gift_type)) %in% c("new", "new gift") ~ "New",
+      tolower(trimws(credit_gift_type)) %in% c("renew", "renewal") ~ "Renew",
+      tolower(trimws(credit_gift_type)) %in% c("upgrade", "upgrade/reset") ~ "Upgrade",
+      tolower(trimws(credit_gift_type)) %in% c("additional", "additional gift") ~ "Additional",
+      TRUE ~ NA_character_
+    ),
+    marketing_code = NA_character_,
+    campaign_name = NA_character_,
+    source_description = NA_character_,
+    designation_detail_id = as.character(designation_detail_id),
+    opportunity_id = NA_character_,
+    payment_frequency = NA_character_,
+    donor_id = constituent_id,
+    fiscal_year = fiscal_year_july(payment_date),
+    is_soft_credit = TRUE,
+    is_team_approach = FALSE,
+    is_unite = FALSE
+  ) |>
+  select(
+    source_table,
+    source_payment_id,
+    constituent_id,
+    constituent_slot,
+    payment_date,
+    fiscal_year,
+    payment_amount,
+    payment_type,
+    gift_kind,
+    gift_type,
+    marketing_code,
+    campaign_name,
+    source_description,
+    designation_detail_id,
+    opportunity_id,
+    payment_frequency,
+    donor_id,
+    is_soft_credit,
+    is_team_approach,
+    is_unite
+  )
+
+soft_credits_clean |> head()
+```
+
+### Combine the cleaned payment sources into a single base table
+
+```{r}
+base_payment_columns <- c(
+  "source_table",
+  "source_payment_id",
+  "constituent_id",
+  "constituent_slot",
+  "payment_date",
+  "fiscal_year",
+  "payment_amount",
+  "payment_type",
+  "gift_kind",
+  "gift_type",
+  "marketing_code",
+  "campaign_name",
+  "source_description",
+  "designation_detail_id",
+  "opportunity_id",
+  "payment_frequency",
+  "donor_id",
+  "is_soft_credit",
+  "is_team_approach",
+  "is_unite"
+)
+
+combined_payment_base <- bind_rows(
+  unite_clean |> select(all_of(base_payment_columns)),
+  team_expanded |> select(all_of(base_payment_columns)),
+  soft_credits_clean |> select(all_of(base_payment_columns))
+) |>
+  mutate(
+    payment_row_id = row_number(),
+    payment_amount = as.numeric(payment_amount),
+    source_table = factor(source_table, levels = c("unite", "team_approach", "soft_credit"))
+  ) |>
+  arrange(source_table, payment_date, constituent_id)
+
+combined_payment_base |> head()
+```
+
+### Double check the combined payment base
+
+```{r}
+combined_payment_base |>
+  count(source_table, name = "n_rows")
+
+combined_payment_base |>
+  summarize(
+    n_rows = n(),
+    n_unique_constituents = n_distinct(constituent_id),
+    total_amount = sum(payment_amount, na.rm = TRUE),
+    median_amount = median(payment_amount, na.rm = TRUE)
+  )
+
+combined_payment_base |>
+  count(is.na(constituent_id), name = "n_rows")
+
+combined_payment_base |>
+  count(is_soft_credit, is_team_approach, is_unite)
+```
+
+### Remove orphan, organization, and duplicate rows
+
+Three problems are fixed here, before any donor-year feature is built:
+
+- Payments whose `constituent_id` is not in the constituent table (including `SYN-ORPHAN`, in both Unite and soft credits) are removed.
+- Constituents typed `Organization` (`SYN-ORG-DAF`, `SYN-ORG-SOFT`) are removed. Their own payments duplicate the soft credits given to the people they fund, so the soft credits are kept as the single record of that money.
+- Exact duplicate rows are dropped.
+
+```{r}
+valid_person_ids <- constituents_w_memberships |>
+  filter(`Constituent Type` != "Organization" | is.na(`Constituent Type`)) |>
+  pull(`Constituent ID`) |>
+  as.character()
+
+payment_cleaning_audit <- combined_payment_base |>
+  summarise(
+    stage = "before",
+    n_rows = n(),
+    total_amount = sum(payment_amount, na.rm = TRUE)
+  )
+
+combined_payment_base <- combined_payment_base |>
+  filter(constituent_id %in% valid_person_ids) |>
+  distinct(
+    source_table, source_payment_id, constituent_id, payment_date, payment_amount,
+    .keep_all = TRUE
+  )
+
+payment_cleaning_audit |>
+  bind_rows(
+    combined_payment_base |>
+      summarise(stage = "after", n_rows = n(), total_amount = sum(payment_amount, na.rm = TRUE))
+  )
+
+stopifnot(!any(str_detect(combined_payment_base$constituent_id, "SYN-")))
+```
+
+Because `donor_year` and every history feature below are built from this cleaned table, the lag and running-total features no longer include orphan or double-counted payments.
+
+At this point, the payment and attribution tables have been normalized into a single long-form base table. The next section will aggregate this payment base to a constituent-month or constituent-fiscal-year analytic frame before joining in passport viewing, cultivation, campaign assignment, and constituent profile features.
+
+## Enrichment table audit and normalization
+
+This section audits the non-transaction enrichment tables before they are joined onto the normalized payment base. The goal is to confirm each file's key structure and data quality issues so the join logic reflects the real business meaning of the data.
+
+### Passport viewing audit
+
+`passport_viewing` is a constituent-year-genre table, not a payment table. It records viewing behavior only for years where a view occurred, and it does not distinguish between "no viewing" and "no account or no consent".
+
+```{r}
+passport_viewing |>
+  count(fiscal_year, name = "n_rows")
+
+passport_viewing |>
+  summarise(
+    n_rows = n(),
+    n_unique_constituents = n_distinct(constituent_id),
+    n_unique_years = n_distinct(fiscal_year),
+    n_unique_genres = n_distinct(genre)
+  )
+
+passport_viewing |>
+  group_by(constituent_id, fiscal_year) |>
+  summarise(n_genre_rows = n(), .groups = "drop") |>
+  count(n_genre_rows)
+
+passport_viewing |>
+  summary()
+```
+
+```{r}
+passport_viewing_clean <- passport_viewing |>
+  rename(
+    titles_viewed = `titles_viewed`,
+    mean_percent_watched = `mean_percent_watched`
+  ) |>
+  mutate(
+    fiscal_year = as.integer(fiscal_year),
+    titles_viewed = as.integer(titles_viewed),
+    mean_percent_watched = as.numeric(mean_percent_watched),
+    viewing_row = 1L
+  ) |>
+  group_by(constituent_id, fiscal_year, genre) |>
+  summarise(
+    titles_viewed = sum(titles_viewed, na.rm = TRUE),
+    mean_percent_watched = mean(mean_percent_watched, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+passport_viewing_clean |> head()
+```
+
+Key interpretation: passport viewing should be aggregated to constituent-year or constituent-year-genre before joining, rather than used as a raw event table.
+
+### Cultivation audit
+
+`cultivation` is a constituent-year treatment table. It contains portfolio assignments and assigned treatment flags, so it should be treated as a donor-year feature matrix rather than a payment table.
+
+```{r}
+cultivation |>
+  count(fiscal_year, name = "n_rows")
+
+cultivation |>
+  summarise(
+    n_rows = n(),
+    n_unique_constituents = n_distinct(synthetic_id),
+    n_unique_years = n_distinct(fiscal_year),
+    selected_n = sum(selected, na.rm = TRUE),
+    contacted_n = sum(contacted, na.rm = TRUE),
+    holdout_n = sum(holdout, na.rm = TRUE),
+    program_adopted_n = sum(program_adopted, na.rm = TRUE)
+  )
+
+cultivation |>
+  mutate(
+    contacted_and_holdout = contacted & holdout,
+    selected_but_not_contacted = selected & !contacted,
+    contacted_but_not_selected = contacted & !selected
+  ) |>
+  summarise(
+    contacted_and_holdout = sum(contacted_and_holdout, na.rm = TRUE),
+    selected_but_not_contacted = sum(selected_but_not_contacted, na.rm = TRUE),
+    contacted_but_not_selected = sum(contacted_but_not_selected, na.rm = TRUE)
+  )
+```
+
+```{r}
+cultivation_clean <- cultivation |>
+  rename(constituent_id = synthetic_id) |>
+  mutate(
+    constituent_id = as.character(constituent_id),
+    fiscal_year = as.integer(fiscal_year),
+    selected = as.logical(selected),
+    contacted = as.logical(contacted),
+    holdout = as.logical(holdout),
+    program_adopted = as.logical(program_adopted)
+  )
+
+cultivation_clean |> head()
+```
+
+Key interpretation: `selected`, `contacted`, `holdout`, and `program_adopted` are all year-specific treatment variables and should be joined on constituent-year. They describe activity in year $t$ (the year being scored), so they are available when predicting year $t+1$.
+
+### Campaign membership audit
+
+`campaign_members` contains campaign membership and response tracking. The project notes that `responded_date` and `response_type` are less accurate and should be treated cautiously; `responded` is more reliable than the specific response metadata.
+
+```{r}
+campaign_members |>
+  summarise(
+    n_rows = n(),
+    n_unique_constituents = n_distinct(constituent_id),
+    n_unique_codes = n_distinct(marketing_code),
+    responded_n = sum(responded, na.rm = TRUE),
+    response_type_missing = sum(is.na(response_type)),
+    responded_date_missing = sum(is.na(responded_date))
+  )
+
+campaign_members |>
+  count(response_type, sort = TRUE)
+
+campaign_members |>
+  filter(responded == TRUE) |>
+  summarise(
+    n_responding_rows = n(),
+    n_unique_constituents = n_distinct(constituent_id),
+    median_response_date = median(as.Date(responded_date), na.rm = TRUE)
+  )
+```
+
+```{r}
+campaign_members_clean <- campaign_members |>
+  mutate(
+    constituent_id = as.character(constituent_id),
+    responded = as.logical(responded),
+    indirect_response = as.logical(indirect_response),
+    campaign_start_date = as.Date(campaign_start_date),
+    responded_date = as.Date(responded_date),
+    marketing_code = trimws(marketing_code),
+    campaign_name = trimws(campaign_name)
+  )
+
+campaign_codes_clean <- campaign_codes |>
+  rename(marketing_code = `Marketing Code`) |>
+  mutate(
+    marketing_code = trimws(marketing_code),
+    `Campaign Type` = as.character(`Campaign Type`),
+    `Communication Method` = as.character(`Communication Method`),
+    Active = as.logical(Active)
+  )
+
+campaign_members_clean |> head()
+campaign_codes_clean |> head()
+```
+
+Key interpretation: `campaign_members` is a campaign assignment table, not a payment table. The more reliable feature is whether a constituent responded in a campaign year; `response_type` and `responded_date` should be used as supplemental checks, not as canonical timing fields. The `Campaign Type` lookup from `campaign_codes` provides a useful categorical description of the campaign channel or effort.
+
+### Constituent profile feature audit
+
+The main profile table is `constituents_w_memberships`. This is the person-level snapshot table and the primary source for constituent features.
+
+```{r}
+constituents_w_memberships |>
+  summarise(
+    n_rows = n(),
+    n_unique_constituents = n_distinct(`Constituent ID`),
+    n_missing_age = sum(is.na(Age)),
+    n_missing_gender = sum(is.na(Gender)),
+    n_missing_major_class = sum(is.na(`Major Donor Class PBS Utah`)),
+    n_missing_sustainer = sum(is.na(`Sustainer PBS Utah`))
+  )
+
+constituents_w_memberships |>
+  count(Gender, sort = TRUE)
+
+constituents_w_memberships |>
+  count(`Major Donor Class PBS Utah`, sort = TRUE)
+
+constituents_w_memberships |>
+  count(`Sustainer PBS Utah`, sort = TRUE)
+```
+
+```{r}
+constituent_profile_clean <- constituents_w_memberships |>
+  rename(constituent_id = `Constituent ID`) |>
+  mutate(
+    constituent_id = as.character(constituent_id),
+    Age = as.integer(Age),
+    Gender = as.character(Gender),
+    `Sustainer PBS Utah` = as.logical(`Sustainer PBS Utah`),
+    `Legacy Circle Member PBS Utah` = as.logical(`Legacy Circle Member PBS Utah`),
+    `Has UofU Legacy Gift` = as.logical(`Has UofU Legacy Gift`),
+    `Major Donor Class PBS Utah` = as.character(`Major Donor Class PBS Utah`),
+    `Marital Status` = case_when(
+      is.na(`Marital Status`) ~ "Unknown",
+      TRUE ~ as.character(`Marital Status`)
+    )
+  )
+
+constituent_profile_clean |> head()
+```
+
+This is the person-level snapshot table and should be joined on `constituent_id` without treating it as a transaction table.
+
+### Enrichment join design
+
+Before making a final analytic frame, each enrichment table should be checked for its canonical key:
+
+- `constituent_profile_clean`: one row per constituent, joined on `constituent_id`
+- `cultivation_clean`: one row per constituent-year, joined on `constituent_id` + `fiscal_year`
+- `passport_viewing_clean`: one row per constituent-year-genre, aggregated to `constituent_id` + `fiscal_year` if needed
+- `campaign_members_clean`: one row per constituent-campaign assignment, joined by `constituent_id` and `marketing_code` when needed
+- `campaign_codes`: lookup table, joined on `Marketing Code`
+
+This section establishes the normalization rules for the later enrichment stage. The cleaned payment base is now ready for aggregation to donor-year or donor-month frames before joining these features in.
+
+## Build the constituent-year donor frame
+
+This section aggregates the cleaned payment base to the donor-year structure. The resulting table is the main analytic frame for the later joins to profile, cultivation, campaign, and passport features.
+
+### Aggregate the payment base to constituent-year totals
+
+```{r}
+donor_year <- combined_payment_base |>
+  group_by(constituent_id, fiscal_year) |>
+  summarise(
+    total_giving = sum(payment_amount, na.rm = TRUE),
+    total_hard_giving = sum(payment_amount[!is_soft_credit], na.rm = TRUE),
+    total_soft_credit = sum(payment_amount[is_soft_credit], na.rm = TRUE),
+    n_payment_rows = n(),
+    n_hard_gift_rows = sum(!is_soft_credit, na.rm = TRUE),
+    n_soft_credit_rows = sum(is_soft_credit, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  arrange(constituent_id, fiscal_year)
+
+donor_year |> head()
+```
+
+This is the main person-year analytic frame. Each row is one constituent in one fiscal year, with total giving, total soft credits, and gift counts.
+
+### Optional monthly donor frame for more granular time models
+
+If a month-level analysis is needed later, the same payment base can be aggregated to constituent-month instead of constituent-year. This is useful for time-series views, campaigns, or donor movement over calendar time.
+
+```{r}
+donor_month <- combined_payment_base |>
+  mutate(
+    year_month = floor_date(payment_date, "month")
+  ) |>
+  group_by(constituent_id, year_month) |>
+  summarise(
+    total_giving = sum(payment_amount, na.rm = TRUE),
+    n_payment_rows = n(),
+    .groups = "drop"
+  ) |>
+  arrange(constituent_id, year_month)
+
+donor_month |> head()
+```
+
+For the main EDA, the donor-year frame is the cleaner unit because the project data dictionary and enrichment tables are defined on a fiscal-year basis.
+
+### Build giving-history features as of each fiscal year
+
+The constituent profile table is a 2026 snapshot. Fields such as `Major Donor Class PBS Utah`, `Annual Giving Group`, `Sustainer PBS Utah`, `Lifetime UofU Fundraising`, `Legacy Circle Member PBS Utah`, and `Has UofU Legacy Gift` reflect giving through 2026, so using them to predict giving in earlier years is target leakage. They are excluded from the model. Equivalent signals are rebuilt below from payments dated on or before the end of each fiscal year $t$ only.
+
+```{r}
+# Largest single payment per donor-year, used for the running maximum
+max_gift_year <- combined_payment_base |>
+  group_by(constituent_id, fiscal_year) |>
+  summarise(
+    max_gift_in_year = max(payment_amount, na.rm = TRUE),
+    recurring_giving = sum(payment_amount[gift_kind %in% "Recurring"], na.rm = TRUE),
+    .groups = "drop"
+  )
+
+last_data_fy <- max(donor_year$fiscal_year, na.rm = TRUE)
+
+# One row per person for every fiscal year from first payment through the last
+# year in the data, so a year with no payments is an explicit $0 row
+donor_year_grid <- donor_year |>
+  group_by(constituent_id) |>
+  reframe(fiscal_year = seq(min(fiscal_year), last_data_fy))
+
+donor_year_history <- donor_year_grid |>
+  left_join(donor_year, by = c("constituent_id", "fiscal_year")) |>
+  left_join(max_gift_year, by = c("constituent_id", "fiscal_year")) |>
+  mutate(
+    across(
+      c(total_giving, total_hard_giving, total_soft_credit,
+        n_payment_rows, n_hard_gift_rows, n_soft_credit_rows,
+        max_gift_in_year, recurring_giving),
+      ~ replace_na(.x, 0)
+    )
+  ) |>
+  arrange(constituent_id, fiscal_year) |>
+  group_by(constituent_id) |>
+  mutate(
+    # Every feature uses only rows up to and including year t
+    prior_year_giving = dplyr::lag(total_giving, default = 0),
+    cumulative_giving = cumsum(total_giving),
+    n_years_given = cumsum(total_giving > 0),
+    last_gift_fy = cummax(if_else(total_giving > 0, fiscal_year, 0L)),
+    years_since_last_gift = if_else(last_gift_fy > 0, fiscal_year - last_gift_fy, NA_integer_),
+    largest_gift_to_date = cummax(max_gift_in_year),
+    ever_major_to_date = as.integer(cummax(total_giving >= 1200) > 0),
+    recurring_share_to_date = cumsum(recurring_giving) / pmax(cumsum(total_giving), 1),
+    sustainer_to_date = as.integer(cumsum(recurring_giving > 0) > 0)
+  ) |>
+  ungroup() |>
+  select(-max_gift_in_year, -recurring_giving, -last_gift_fy)
+
+donor_year_history |>
+  summarise(
+    n_rows = n(),
+    n_constituents = n_distinct(constituent_id),
+    share_zero_giving_rows = mean(total_giving == 0)
+  )
+
+donor_year_history |> head()
+```
+
+Rows with `total_giving == 0` are years in which the person made no payment. They are kept, with giving set to $0, so next-year giving is measured for everyone still in the data, not only for people who gave again.
+
+### Join the annual donor frame to stable profile features
+
+Only profile fields that do not encode post-year-$t$ information are kept: `Gender` and `UofU Degree Count` (treated as stable). `Age` is a 2026 value, so it is converted to age in year $t$ (`Age - (2026 - fiscal_year)`). `Marital Status` and address fields can change over time and cannot be dated from a single snapshot, so they are dropped.
+
+```{r}
+snapshot_year <- 2026L
+
+donor_year_profile <- donor_year_history |>
+  left_join(
+    constituent_profile_clean |>
+      select(
+        constituent_id,
+        Age,
+        Gender,
+        `UofU Degree Count`
+      ),
+    by = "constituent_id"
+  ) |>
+  mutate(Age = Age - (snapshot_year - fiscal_year)) |>
+  rename(age_at_year = Age)
+
+donor_year_profile |> head()
+```
+
+### Join cultivation and campaign membership
+
+The cultivation table is year-specific and should join on `constituent_id` + `fiscal_year`. Campaign membership is best handled at the constituent-campaign level, but for donor-year summaries it can be summarized to constituent-year responses.
+
+```{r}
+campaign_year_summary <- campaign_members_clean |>
+  left_join(
+    campaign_codes_clean |>
+      select(marketing_code, `Campaign Type`, `Communication Method`, Active),
+    by = "marketing_code"
+  ) |>
+  mutate(fiscal_year = fiscal_year_july(campaign_start_date)) |>
+  group_by(constituent_id, fiscal_year) |>
+  summarise(
+    campaign_count = n(),
+    responded_count = sum(responded, na.rm = TRUE),
+    responded_any = as.integer(any(responded, na.rm = TRUE)),
+    indirect_response_any = as.integer(any(indirect_response, na.rm = TRUE)),
+    campaign_type_count = n_distinct(`Campaign Type`, na.rm = TRUE),
+    campaign_type_primary = ifelse(
+      n_distinct(`Campaign Type`, na.rm = TRUE) > 0,
+      first(sort(unique(na.omit(`Campaign Type`)))),
+      "None"
+    ),
+    communication_method_primary = ifelse(
+      n_distinct(`Communication Method`, na.rm = TRUE) > 0,
+      first(sort(unique(na.omit(`Communication Method`)))),
+      "None"
+    ),
+    .groups = "drop"
+  )
+
+# Merge cultivation and campaign activity into the annual frame
+analytical_donor_year <- donor_year_profile |>
+  left_join(
+    cultivation_clean,
+    by = c("constituent_id", "fiscal_year")
+  ) |>
+  left_join(
+    campaign_year_summary,
+    by = c("constituent_id", "fiscal_year")
+  )
+
+analytical_donor_year |> head()
+```
+
+### Add passport viewing at the donor-year level
+
+The raw passport table is a constituent-year-genre table. For a person-year donor model, it is often simplest to aggregate it to the constituent-year level before joining.
+
+```{r}
+passport_year_summary <- passport_viewing_clean |>
+  group_by(constituent_id, fiscal_year) |>
+  summarise(
+    total_titles_viewed = sum(titles_viewed, na.rm = TRUE),
+    avg_percent_watched = mean(mean_percent_watched, na.rm = TRUE),
+    n_genres_viewed = n_distinct(genre),
+    genres_viewed = paste(sort(unique(genre)), collapse = "; "),
+    .groups = "drop"
+  )
+
+analytical_donor_year <- analytical_donor_year |>
+  left_join(
+    passport_year_summary,
+    by = c("constituent_id", "fiscal_year")
+  )
+
+analytical_donor_year |> head()
+```
+
+### Create a clean exploratory donor-year dataset
+
+```{r}
+exploratory_donor_year <- analytical_donor_year |>
+  mutate(
+    fiscal_year = as.integer(fiscal_year),
+    total_giving = replace_na(total_giving, 0),
+    total_soft_credit = replace_na(total_soft_credit, 0),
+    responded_any = replace_na(responded_any, 0),
+    indirect_response_any = replace_na(indirect_response_any, 0),
+    selected = replace_na(selected, FALSE),
+    contacted = replace_na(contacted, FALSE),
+    holdout = replace_na(holdout, FALSE),
+    program_adopted = replace_na(program_adopted, FALSE),
+    total_titles_viewed = replace_na(total_titles_viewed, 0),
+    avg_percent_watched = replace_na(avg_percent_watched, 0),
+    n_genres_viewed = replace_na(n_genres_viewed, 0),
+    campaign_type_count = replace_na(campaign_type_count, 0),
+    campaign_type_primary = replace_na(campaign_type_primary, "None"),
+    communication_method_primary = replace_na(communication_method_primary, "None"),
+    Gender = as.factor(Gender)
+  )
+
+exploratory_donor_year |> head()
+```
+
+This donor-year frame retains both the annual viewing totals and a compact genre summary for each person-year, so a donor who watched multiple genres in a fiscal year will show a concatenated string like `Drama; History` rather than losing that information entirely.
+
+This donor-year frame is now the core analytic dataset for the EDA. It keeps the data at a coherent level: one row per constituent per fiscal year, with giving, profile, treatment, campaign, and viewing features aligned to that same unit.
+
+The next stage is supervised modeling on this donor-year frame.
+
+## Data Preparation
+
+The modeling frame is built at the constituent-year level. Payment and attribution records from Unite, Team Approach legacy, and soft credits are normalized into one long table, then aggregated to annual giving totals and joined to profile, campaign, cultivation, and viewing features.
+
+For transformations, donor-year outcomes are built on a complete person-by-fiscal-year grid, with years of no payments set to $0. `next_year_giving` is giving in exactly the following fiscal year, and it is converted into two targets: a binary `target_1200` and a multiclass `amount_band` for positive cases. The modeling pool contains only person-years in which the person gave less than $1,200, because the purpose is to find new major donors; lapsed major donors stay in the pool and current major donors are left to stewardship. Predictors are built only from information available by the end of year $t$ (giving history to date, same-year campaign, cultivation and viewing activity, age in year $t$), so the 2026 profile snapshot fields are excluded. Categorical predictors are consolidated for rare levels, unknown/missing categories are handled explicitly, and predictors are one-hot encoded for model engines that require numeric matrices.
+
+For missing values, structural missingness is preserved where substantively meaningful. During preprocessing, numeric predictors are median-imputed and nominal predictors are mode-imputed to keep train/test schemas aligned. Logical indicators are converted to 0/1 before matrix-based modeling.
+
+## Modeling Process
+
+The modeling approach is two-stage. Stage 1 predicts whether a constituent will give at least $1,200 in the next fiscal year, which matches the PBS Utah major-donor designation threshold (`target_1200`). Stage 2 then estimates the probability distribution over next-year gift-size bands for the positive cases (`amount_band`), which supports expected-value ranking and solicitation planning.
+
+Candidate models for Stage 1 (binary target) are penalized logistic regression, elastic net logistic regression, and gradient-boosted trees (XGBoost). Candidate models for Stage 2 (amount band among positive cases, with the top two bands merged into "$5k+") are multinomial regression and multiclass XGBoost. All candidates are run; none is skipped.
+
+Model selection uses cross-validation grouped by person on the tuning period only (fiscal years up to 2020), with negatives downsampled to 5% for speed. Stage 1 uses `pr_auc`, `roc_auc`, and `mn_log_loss`, with `pr_auc` deciding the winner; Stage 2 uses `mn_log_loss` and `accuracy`, with log loss deciding the winner. The chosen configurations are then refit for each test year in a rolling-origin evaluation (2021-2025) and compared with simple fundraiser rules, such as ranking by last year's giving, on how many future major donors appear near the top of the list.
+
+## Supervised modeling setup for next-year $1,200+ donors
+
+The modeling objective is to identify constituent-year records most likely to give at least $1,200 in the next fiscal year, then estimate likely gift ranges among those likely donors.
+
+```{r}
+suppressPackageStartupMessages({
+  library(tidymodels)
+  library(dplyr)
+  library(stringr)
+})
+
+tidymodels_prefer()
+set.seed(7341)
+
+# Run time controls: fast_mode shrinks the folds and tuning grids; set it to FALSE
+# for the final model search. All candidate models are always run.
+fast_mode <- TRUE
+n_folds <- if (fast_mode) 3 else 5
+gbt_grid_size <- if (fast_mode) 6 else 12
+elastic_levels <- if (fast_mode) 4 else 6
+
+# Share of negative rows kept when training, and the last year used for tuning
+neg_keep_rate <- 0.05
+tune_end_year <- 2020L
+```
+
+### Build the next-year outcome frame
+
+The ranked list is for finding new major donors, so the modeling pool is restricted to person-years in which the person gave less than $1,200. The same pool is used for training, testing and the benchmark. Lapsed major donors (people who gave $1,200 or more in an earlier year but not in year $t$) stay in the pool, flagged by `ever_major_to_date`. Current major donors are excluded from the model and would be handled by stewardship.
+
+```{r}
+model_donor_year <- exploratory_donor_year |>
+  arrange(constituent_id, fiscal_year) |>
+  group_by(constituent_id) |>
+  mutate(
+    # The frame has one row per person per fiscal year (zeros included),
+    # so lead() is giving in exactly fiscal_year + 1
+    next_fiscal_year = lead(fiscal_year),
+    next_year_giving = lead(total_giving)
+  ) |>
+  ungroup() |>
+  # The last fiscal year in the data has no following year
+  filter(!is.na(next_year_giving)) |>
+  # Prospect pool: people giving under $1,200 in year t. Current major donors
+  # are already known; lapsed major donors (ever_major_to_date == 1) stay in.
+  filter(total_giving < 1200) |>
+  mutate(
+    target_1200 = factor(if_else(next_year_giving >= 1200, "yes", "no"), levels = c("no", "yes")),
+    amount_band = case_when(
+      next_year_giving < 1200 ~ NA_character_,
+      next_year_giving < 2000 ~ "band_1_2k_1_9k",
+      next_year_giving < 5000 ~ "band_2k_4_9k",
+      TRUE ~ "band_5k_plus"
+    ),
+    amount_band = factor(
+      amount_band,
+      levels = c("band_1_2k_1_9k", "band_2k_4_9k", "band_5k_plus")
+    )
+  )
+
+stopifnot(all(model_donor_year$next_fiscal_year == model_donor_year$fiscal_year + 1L))
+
+model_donor_year |>
+  group_by(ever_major_to_date) |>
+  summarise(
+    n_rows = n(),
+    n_positive = sum(target_1200 == "yes"),
+    positive_rate = mean(target_1200 == "yes"),
+    .groups = "drop"
+  )
+
+model_donor_year |>
+  summarise(
+    n_rows = n(),
+    n_constituents = n_distinct(constituent_id),
+    positive_rate = mean(target_1200 == "yes"),
+    min_fy = min(fiscal_year),
+    max_fy = max(fiscal_year)
+  )
+
+model_donor_year |>
+  filter(target_1200 == "yes") |>
+  count(amount_band) |>
+  mutate(
+    amount_band_label = recode(
+      amount_band,
+      band_1_2k_1_9k = "$1.2k-$1.9k",
+      band_2k_4_9k = "$2k-$4.9k",
+      band_5k_plus = "$5k+"
+    )
+  ) |>
+  mutate(share = n / sum(n))
+```
+
+### Evaluation design: rolling origin
+
+Evaluation uses a rolling origin. For each test year $T$ from 2021 to 2025, models are trained only on rows with fiscal year up to $T-1$ (their next-year outcomes fall in year $T$ or earlier), then score everyone in the prospect pool in year $T$ to predict giving in $T+1$. Scored rows from the five test years are pooled before any metric is computed, which gives far more positives than a single test year.
+
+Hyperparameters are tuned once, using only fiscal years up to 2020, with cross-validation grouped by person (the same person appears in many years, and random folds would put one person on both sides of a split). The chosen configuration is then refit for each test year without re-tuning.
+
+Positives are very rare, so training uses every positive row and a random 5% of negative rows. Predicted probabilities are mapped back to the true scale with the standard prior correction $p = r\,p_s / (1 - p_s + r\,p_s)$, where $r$ is the share of negatives kept and $p_s$ is the probability on the downsampled scale. Evaluation always uses the full, unsampled pool. Cross-validation scores below are computed on the downsampled data, so they are useful for comparing models but not as absolute performance.
+
+```{r}
+model_data <- model_donor_year |>
+  mutate(across(where(is.logical), as.integer))
+
+# Keep every positive row and a random share of negative rows
+downsample_negatives <- function(dat, rate = neg_keep_rate) {
+  dat |>
+    filter(target_1200 == "yes" | runif(n()) < rate)
+}
+
+# Map probabilities from the downsampled scale back to the true scale
+correct_prior <- function(p, rate = neg_keep_rate) {
+  rate * p / (1 - p + rate * p)
+}
+
+band_levels <- levels(model_data$amount_band)
+
+set.seed(7341)
+tune_data <- model_data |>
+  filter(fiscal_year <= tune_end_year) |>
+  downsample_negatives()
+
+tune_data |>
+  count(target_1200) |>
+  mutate(share = n / sum(n))
+```
+
+### Stage 1 model candidates: probability of $1,200+ next year
+
+```{r}
+stage1_recipe <- recipe(target_1200 ~ ., data = tune_data) |>
+  # fiscal_year is an id so models cannot extrapolate a time trend
+  update_role(constituent_id, fiscal_year, next_fiscal_year, next_year_giving, amount_band, new_role = "id") |>
+  # Remove high-cardinality fields that are not core modeling signals
+  step_rm(any_of(c("genres_viewed", "portfolio_id"))) |>
+  step_other(all_nominal_predictors(), threshold = 0.01, other = "other") |>
+  step_novel(all_nominal_predictors()) |>
+  step_unknown(all_nominal_predictors()) |>
+  step_impute_median(all_numeric_predictors()) |>
+  step_impute_mode(all_nominal_predictors()) |>
+  step_dummy(all_nominal_predictors()) |>
+  step_zv(all_predictors())
+
+set.seed(2210)
+stage1_folds <- group_vfold_cv(tune_data, group = constituent_id, v = n_folds)
+
+# Positives in each assessment fold
+map_int(stage1_folds$splits, \(s) sum(assessment(s)$target_1200 == "yes"))
+
+stage1_metrics <- metric_set(pr_auc, roc_auc, mn_log_loss)
+
+spec_logistic <- logistic_reg(penalty = 0.001, mixture = 0) |>
+  set_engine("glmnet") |>
+  set_mode("classification")
+
+spec_elastic <- logistic_reg(penalty = tune(), mixture = tune()) |>
+  set_engine("glmnet") |>
+  set_mode("classification")
+
+# One thread per fit keeps memory use predictable
+spec_gbt <- boost_tree(
+  trees = tune(),
+  tree_depth = tune(),
+  learn_rate = tune(),
+  min_n = tune(),
+  loss_reduction = tune(),
+  sample_size = tune(),
+  mtry = tune()
+) |>
+  set_engine("xgboost", nthread = 1) |>
+  set_mode("classification")
+
+wf_logistic <- workflow() |> add_recipe(stage1_recipe) |> add_model(spec_logistic)
+wf_elastic <- workflow() |> add_recipe(stage1_recipe) |> add_model(spec_elastic)
+wf_gbt <- workflow() |> add_recipe(stage1_recipe) |> add_model(spec_gbt)
+```
+
+#### Leakage guard
+
+Fails the render if any 2026 snapshot field is a predictor, or if next-year fields are not restricted to the `id` role.
+
+```{r}
+banned_predictors <- c(
+  "Major Donor Class PBS Utah", "Annual Giving Group", "Sustainer PBS Utah",
+  "Lifetime UofU Fundraising", "Legacy Circle Member PBS Utah", "Has UofU Legacy Gift",
+  "Marital Status", "Address ZIP", "Address City", "Constituent Type",
+  "Previous FY UofU Cash", "Prospect Committed Giving Amount UofU"
+)
+
+check_no_leakage <- function(rec, banned = banned_predictors) {
+  info <- summary(rec)
+  hits <- intersect(info$variable[info$role %in% c("predictor", "outcome")], banned)
+  if (length(hits) > 0) {
+    stop("Leakage guard: banned columns reached the recipe: ", paste(hits, collapse = ", "))
+  }
+  ids <- info$variable[info$role == "id"]
+  if (!all(c("next_year_giving", "next_fiscal_year") %in% ids)) {
+    stop("Leakage guard: next-year fields are not restricted to the id role")
+  }
+  invisible(TRUE)
+}
+
+check_no_leakage(stage1_recipe)
+```
+
+All three Stage 1 candidates are run: ridge logistic regression with a fixed penalty, elastic net logistic regression (tuned), and XGBoost (tuned). `event_level = "second"` makes "yes" the event, so PR AUC measures the right class. The XGBoost search ranges are narrowed (for example `mtry` up to 15) to keep memory use and run time manageable.
+
+```{r}
+ctrl_res <- control_resamples(event_level = "second")
+ctrl_grid <- control_grid(event_level = "second")
+
+params_gbt <- wf_gbt |>
+  extract_parameter_set_dials() |>
+  update(
+    mtry = mtry(c(3L, 15L)),
+    trees = trees(c(100L, 400L)),
+    tree_depth = tree_depth(c(2L, 6L)),
+    min_n = min_n(c(10L, 60L)),
+    sample_size = sample_prop(c(0.5, 1))
+  )
+
+set.seed(6054)
+grid_gbt <- grid_space_filling(params_gbt, size = gbt_grid_size)
+
+stage1_time <- system.time({
+  res_logistic <- fit_resamples(
+    wf_logistic,
+    resamples = stage1_folds,
+    metrics = stage1_metrics,
+    control = ctrl_res
+  )
+
+  res_elastic <- tune_grid(
+    wf_elastic,
+    resamples = stage1_folds,
+    grid = grid_regular(penalty(), mixture(), levels = elastic_levels),
+    metrics = stage1_metrics,
+    control = ctrl_grid
+  )
+
+  res_gbt <- tune_grid(
+    wf_gbt,
+    resamples = stage1_folds,
+    grid = grid_gbt,
+    metrics = stage1_metrics,
+    control = ctrl_grid
+  )
+})
+
+# Metrics at the best configuration of each candidate, chosen on the primary metric
+best_config_metrics <- function(res, model, primary, maximize = TRUE) {
+  m <- collect_metrics(res)
+  p <- filter(m, .metric == primary)
+  best <- if (maximize) {
+    slice_max(p, mean, n = 1, with_ties = FALSE)
+  } else {
+    slice_min(p, mean, n = 1, with_ties = FALSE)
+  }
+  m |>
+    filter(.config == best$.config) |>
+    mutate(model = model) |>
+    select(model, .metric, mean, std_err, .config)
+}
+
+stage1_results <- bind_rows(
+  best_config_metrics(res_logistic, "logistic", "pr_auc"),
+  best_config_metrics(res_elastic, "elastic_net", "pr_auc"),
+  best_config_metrics(res_gbt, "xgboost", "pr_auc")
+) |>
+  arrange(.metric, model)
+
+stage1_results |>
+  mutate(across(c(mean, std_err), \(x) round(x, 4)))
+```
+
+The winner is chosen from these results by PR AUC. When the models are within one or two standard errors of each other, as they may be here, the choice is not meaningful, and the rolling-origin evaluation below is the better guide to performance.
+
+```{r}
+stage1_winner <- stage1_results |>
+  filter(.metric == "pr_auc") |>
+  slice_max(mean, n = 1, with_ties = FALSE) |>
+  pull(model)
+
+final_stage1_wf <- switch(
+  stage1_winner,
+  logistic = wf_logistic,
+  elastic_net = finalize_workflow(wf_elastic, select_best(res_elastic, metric = "pr_auc")),
+  xgboost = finalize_workflow(wf_gbt, select_best(res_gbt, metric = "pr_auc"))
+)
+
+stage1_winner
+```
+
+### Stage 2 candidates: amount-band probabilities among positive cases
+
+The two highest bands are merged into a single "$5k+" band. In the tuning window the $5k-$9.9k and $10k+ bands had only 23 and 13 cases, too few to estimate separately.
+
+```{r}
+tune_data_stage2 <- tune_data |>
+  filter(target_1200 == "yes") |>
+  mutate(amount_band = droplevels(amount_band))
+
+tune_data_stage2 |>
+  count(amount_band)
+
+stage2_recipe <- recipe(amount_band ~ ., data = tune_data_stage2) |>
+  update_role(constituent_id, fiscal_year, next_fiscal_year, next_year_giving, target_1200, new_role = "id") |>
+  # Keep Stage 2 feature space aligned with Stage 1 preprocessing
+  step_rm(any_of(c("genres_viewed", "portfolio_id"))) |>
+  step_other(all_nominal_predictors(), threshold = 0.01, other = "other") |>
+  step_novel(all_nominal_predictors()) |>
+  step_unknown(all_nominal_predictors()) |>
+  step_impute_median(all_numeric_predictors()) |>
+  step_impute_mode(all_nominal_predictors()) |>
+  step_dummy(all_nominal_predictors()) |>
+  step_zv(all_predictors())
+
+check_no_leakage(stage2_recipe)
+
+set.seed(8120)
+stage2_folds <- group_vfold_cv(tune_data_stage2, group = constituent_id, v = n_folds)
+stage2_metrics <- metric_set(mn_log_loss, accuracy)
+
+spec_multinom <- multinom_reg(penalty = 0.001) |>
+  set_engine("nnet") |>
+  set_mode("classification")
+
+spec_gbt_multi <- boost_tree(
+  trees = tune(),
+  tree_depth = tune(),
+  learn_rate = tune(),
+  min_n = tune(),
+  loss_reduction = tune(),
+  sample_size = tune(),
+  mtry = tune()
+) |>
+  set_engine("xgboost", nthread = 1) |>
+  set_mode("classification")
+
+wf_multinom <- workflow() |> add_recipe(stage2_recipe) |> add_model(spec_multinom)
+wf_gbt_multi <- workflow() |> add_recipe(stage2_recipe) |> add_model(spec_gbt_multi)
+```
+
+```{r}
+res_multinom <- fit_resamples(
+  wf_multinom,
+  resamples = stage2_folds,
+  metrics = stage2_metrics
+)
+
+params_gbt_multi <- wf_gbt_multi |>
+  extract_parameter_set_dials() |>
+  update(
+    mtry = mtry(c(3L, 15L)),
+    trees = trees(c(50L, 300L)),
+    tree_depth = tree_depth(c(1L, 4L)),
+    min_n = min_n(c(5L, 30L))
+  )
+
+set.seed(4417)
+res_gbt_multi <- tune_grid(
+  wf_gbt_multi,
+  resamples = stage2_folds,
+  grid = grid_space_filling(params_gbt_multi, size = gbt_grid_size),
+  metrics = stage2_metrics
+)
+
+# Reference point: always predict the training class proportions
+stage2_baseline_logloss <- {
+  p <- prop.table(table(tune_data_stage2$amount_band))
+  -mean(log(p[as.character(tune_data_stage2$amount_band)]))
+}
+
+stage2_results <- bind_rows(
+  best_config_metrics(res_multinom, "multinomial", "mn_log_loss", maximize = FALSE),
+  best_config_metrics(res_gbt_multi, "xgboost_multiclass", "mn_log_loss", maximize = FALSE)
+) |>
+  arrange(.metric, model)
+
+stage2_winner <- stage2_results |>
+  filter(.metric == "mn_log_loss") |>
+  slice_min(mean, n = 1, with_ties = FALSE) |>
+  pull(model)
+
+final_stage2_wf <- switch(
+  stage2_winner,
+  multinomial = wf_multinom,
+  xgboost_multiclass = finalize_workflow(
+    wf_gbt_multi,
+    select_best(res_gbt_multi, metric = "mn_log_loss")
+  )
+)
+
+stage2_results |>
+  mutate(across(c(mean, std_err), \(x) round(x, 4)))
+
+round(stage2_baseline_logloss, 4)
+stage2_winner
+```
+
+Stage 2 is compared with a class-proportion baseline. If its log loss is close to the baseline, the amount model carries little information about gift size, and expected giving will rank people much like the probability alone.
+
+### Scoring and the rolling-origin run
+
+Expected next-year giving is the corrected probability of a $1,200+ gift times the expected gift size given a major gift. The expected size weights each band by its predicted probability, using the median gift in that band among the training positives. The median is used because the top band is very skewed. The mean-based version is kept as a sensitivity check.
+
+```{r}
+test_years <- 2021:2025
+
+fit_window <- function(train_all) {
+  train1 <- downsample_negatives(train_all)
+  train2 <- train_all |>
+    filter(target_1200 == "yes") |>
+    mutate(amount_band = factor(amount_band, levels = band_levels))
+  list(
+    fit1 = fit(final_stage1_wf, data = train1),
+    fit2 = fit(final_stage2_wf, data = train2),
+    band_median = tapply(train2$next_year_giving, train2$amount_band, median)[band_levels],
+    band_mean = tapply(train2$next_year_giving, train2$amount_band, mean)[band_levels]
+  )
+}
+
+score_pool <- function(pool, w) {
+  p1 <- predict(w$fit1, new_data = pool, type = "prob")
+  p2 <- predict(w$fit2, new_data = pool, type = "prob")
+  band_probs <- as.matrix(p2[paste0(".pred_", band_levels)])
+
+  pool |>
+    select(
+      constituent_id, fiscal_year, ever_major_to_date, total_giving,
+      cumulative_giving, largest_gift_to_date, next_year_giving, target_1200
+    ) |>
+    bind_cols(p2) |>
+    mutate(
+      p_major_1200 = correct_prior(p1$.pred_yes),
+      expected_amount_if_major = drop(band_probs %*% w$band_median),
+      expected_next_giving = p_major_1200 * expected_amount_if_major,
+      expected_next_giving_mean = p_major_1200 * drop(band_probs %*% w$band_mean)
+    )
+}
+
+score_window <- function(test_year) {
+  set.seed(5200 + test_year)
+  w <- fit_window(filter(model_data, fiscal_year <= test_year - 1L))
+  score_pool(filter(model_data, fiscal_year == test_year), w)
+}
+
+rolling_time <- system.time(
+  rolling_scored <- bind_rows(map(test_years, score_window))
+)
+
+rolling_scored |>
+  group_by(fiscal_year) |>
+  summarise(
+    pool = n(),
+    positives = sum(target_1200 == "yes"),
+    positives_lapsed = sum(target_1200 == "yes" & ever_major_to_date == 1),
+    mean_predicted = mean(p_major_1200),
+    actual_rate = mean(target_1200 == "yes"),
+    .groups = "drop"
+  )
+```
+
+The last two columns compare the average corrected probability with the actual positive rate in each test year, as a rough calibration check.
+
+### Final scoring table for solicitation planning
+
+The deployed list uses models trained on every year with a known outcome (through fiscal 2025) and scores the prospect pool in fiscal 2026: people who gave less than $1,200 in 2026. Their outcome, giving in fiscal 2027, is not yet known.
+
+```{r}
+set.seed(6611)
+w_final <- fit_window(model_data)
+
+pool_latest <- exploratory_donor_year |>
+  filter(fiscal_year == last_data_fy, total_giving < 1200) |>
+  mutate(
+    across(where(is.logical), as.integer),
+    # Outcome columns are not yet known; present only so the recipe can run
+    next_fiscal_year = NA_integer_,
+    next_year_giving = NA_real_,
+    target_1200 = factor(NA_character_, levels = c("no", "yes")),
+    amount_band = factor(NA_character_, levels = band_levels)
+  )
+
+final_ranked <- score_pool(pool_latest, w_final) |>
+  arrange(desc(expected_next_giving)) |>
+  mutate(
+    top_band = band_levels[max.col(across(all_of(paste0(".pred_", band_levels))), ties.method = "first")]
+  ) |>
+  select(
+    constituent_id, fiscal_year, ever_major_to_date, total_giving,
+    p_major_1200, starts_with(".pred_band_"), expected_amount_if_major,
+    expected_next_giving, top_band
+  )
+
+# No orphan or organization IDs may appear in the ranked list
+stopifnot(!any(str_detect(final_ranked$constituent_id, "SYN-")))
+
+final_ranked |> head(20)
+```
+
+## Model Performance
+
+Accuracy is not informative here: predicting "no" for everyone is almost always correct, so any model matches that baseline. The relevant question is how many future major donors each method puts near the top of a fixed-length list. Each year's list is built from that year's pool, and the lists from all five test years are pooled for the metrics. Methods compared:
+
+- `model_expected`: ranked by expected next-year giving (the model).
+- `model_expected_mean`: the same, with the mean gift per band instead of the median.
+- `model_probability`: ranked by the probability of a $1,200+ gift only, to show whether the amount stage adds value.
+- `bench_last_year`: ranked by giving in the most recent year, a rule a fundraiser could use.
+- `bench_cumulative`: ranked by total giving to date.
+
+Ties (many people have identical giving) are broken at random.
+
+```{r}
+methods <- c(
+  model_expected = "expected_next_giving",
+  model_expected_mean = "expected_next_giving_mean",
+  model_probability = "p_major_1200",
+  bench_last_year = "total_giving",
+  bench_cumulative = "cumulative_giving"
+)
+list_sizes <- c(top_1pct = 0.01, top_5pct = 0.05, top_10pct = 0.10)
+
+set.seed(3716)
+flagged <- rolling_scored |>
+  group_by(fiscal_year) |>
+  group_modify(\(d, key) {
+    n <- nrow(d)
+    for (m in names(methods)) {
+      r <- rank(-d[[methods[[m]]]], ties.method = "random")
+      for (k in names(list_sizes)) {
+        d[[paste(m, k, sep = "__")]] <- r <= ceiling(list_sizes[[k]] * n)
+      }
+    }
+    d
+  }) |>
+  ungroup()
+
+flag_cols <- grep("__", names(flagged), value = TRUE)
+is_pos <- flagged$target_1200 == "yes"
+is_lapsed <- flagged$ever_major_to_date == 1
+# People who gave exactly $600 in the year, a pattern in these synthetic data
+is_600 <- flagged$total_giving == 600
+
+# Per-person sums, so the bootstrap can resample people rather than rows
+mats <- lapply(flag_cols, \(f) {
+  x <- flagged[[f]]
+  out <- cbind(x, x & is_pos, x & is_pos & is_lapsed, x & is_pos & is_600)
+  colnames(out) <- paste(f, c("listed", "hits", "hits_lapsed", "hits_600"), sep = "|")
+  out
+})
+person_mat <- cbind(
+  pos = is_pos,
+  pos_lapsed = is_pos & is_lapsed,
+  pos_600 = is_pos & is_600,
+  do.call(cbind, mats)
+) * 1
+person_sums <- rowsum(person_mat, group = flagged$constituent_id)
+
+stat_fun <- function(s) {
+  out <- numeric(0)
+  for (m in names(methods)) {
+    for (k in names(list_sizes)) {
+      f <- paste(m, k, sep = "__")
+      h <- s[[paste0(f, "|hits")]]
+      hl <- s[[paste0(f, "|hits_lapsed")]]
+      h6 <- s[[paste0(f, "|hits_600")]]
+      out[paste("recall", m, k, sep = "__")] <- h / s[["pos"]]
+      out[paste("recall_lapsed", m, k, sep = "__")] <- hl / s[["pos_lapsed"]]
+      out[paste("recall_never_major", m, k, sep = "__")] <- (h - hl) / (s[["pos"]] - s[["pos_lapsed"]])
+      out[paste("recall_not600", m, k, sep = "__")] <- (h - h6) / (s[["pos"]] - s[["pos_600"]])
+    }
+  }
+  for (k in names(list_sizes)) {
+    rec <- \(m) s[[paste0(m, "__", k, "|hits")]] / s[["pos"]]
+    out[paste("diff_vs_last_year", "model_expected", k, sep = "__")] <-
+      rec("model_expected") - rec("bench_last_year")
+    out[paste("diff_vs_probability", "model_expected", k, sep = "__")] <-
+      rec("model_expected") - rec("model_probability")
+  }
+  out
+}
+
+# Poisson bootstrap over people; the same weights are applied to every method
+set.seed(9143)
+n_boot <- 1000
+n_people <- nrow(person_sums)
+boot_stats <- replicate(
+  n_boot,
+  stat_fun(as.data.frame(t(drop(crossprod(rpois(n_people, 1), person_sums)))))
+)
+
+point <- stat_fun(as.data.frame(t(colSums(person_sums))))
+topk_summary <- tibble(
+  name = names(point),
+  estimate = unname(point),
+  lo = apply(boot_stats, 1, quantile, probs = 0.025, na.rm = TRUE),
+  hi = apply(boot_stats, 1, quantile, probs = 0.975, na.rm = TRUE)
+) |>
+  separate(name, c("metric", "method", "top"), sep = "__")
+
+show_metric <- function(metric_name) {
+  topk_summary |>
+    filter(metric == metric_name, method != "model_expected_mean") |>
+    mutate(
+      top = factor(top, levels = names(list_sizes)),
+      ci = sprintf("%.3f (%.3f-%.3f)", estimate, lo, hi)
+    ) |>
+    select(method, top, ci) |>
+    pivot_wider(names_from = top, values_from = ci)
+}
+
+pooled_counts <- tibble(
+  pooled_positives = sum(is_pos),
+  lapsed_major = sum(is_pos & is_lapsed),
+  never_major = sum(is_pos & !is_lapsed),
+  exactly_600_last_year = sum(is_pos & is_600)
+)
+pooled_counts
+```
+
+### Recall of future major donors
+
+Recall is the share of all future major donors in the pooled pool that appear in the top list. Intervals are 95% bootstrap intervals from 1,000 resamples of people, with the five test years pooled.
+
+```{r}
+show_metric("recall")
+```
+
+Model minus benchmark, using the same bootstrap resamples (paired):
+
+```{r}
+topk_summary |>
+  filter(str_starts(metric, "diff")) |>
+  mutate(across(c(estimate, lo, hi), \(x) round(x, 3)))
+```
+
+### Where the model finds donors
+
+```{r}
+# Lapsed major donors: gave $1,200+ in an earlier year but under $1,200 in the base year
+show_metric("recall_lapsed")
+
+# People who never gave $1,200+ before: the new major donors
+show_metric("recall_never_major")
+
+# Excluding people who gave exactly $600 in the base year
+show_metric("recall_not600")
+```
+
+### Mean versus median band value
+
+```{r}
+rolling_scored |>
+  group_by(fiscal_year) |>
+  summarise(
+    spearman = cor(expected_next_giving, expected_next_giving_mean, method = "spearman"),
+    top_1pct_overlap = {
+      k <- ceiling(0.01 * n())
+      length(intersect(
+        order(-expected_next_giving)[1:k],
+        order(-expected_next_giving_mean)[1:k]
+      )) / k
+    },
+    .groups = "drop"
+  )
+```
+
+## K-means 5-profile model
+
+This segmentation uses the same `exploratory_donor_year` frame as the supervised models, but aggregates its FY2021--FY2026 records into one behavioral history per constituent. That preserves the supervised model's source data while matching the person-level unit needed for donor profiles. Organization records are excluded. Non-positive annual net giving (for example, a reversal) is treated as zero only for clustering so it can be safely log-transformed; the shared donor-year frame is not altered.
+
+Because `exploratory_donor_year` begins with payment/soft-credit records, this version profiles constituents with observed giving history. Passport viewing is included for their observed donor-years, but people with viewing and no giving record cannot form a separate viewing-only profile from this shared frame.
+
+```{r}
+# Build one FY2021--FY2026 behavioral record per person from the shared frame.
+cluster_people <- constituents_w_memberships |>
+  transmute(
+    constituent_id = as.character(`Constituent ID`),
+    constituent_type = `Primary Constituent Type`
+  ) |>
+  filter(constituent_type != "Organization") |>
+  select(constituent_id)
+
+profile_base <- exploratory_donor_year |>
+  inner_join(cluster_people, by = "constituent_id") |>
+  filter(fiscal_year %in% 2021:2026) |>
+  mutate(
+    cluster_giving = pmax(total_giving, 0),
+    cluster_soft_credit = pmax(total_soft_credit, 0)
+  ) |>
+  group_by(constituent_id) |>
+  summarise(
+    total_giving = sum(cluster_giving, na.rm = TRUE),
+    giving_years = sum(cluster_giving > 0, na.rm = TRUE),
+    payment_count = sum(n_payment_rows[cluster_giving > 0], na.rm = TRUE),
+    soft_credit_share = {
+      giving <- sum(cluster_giving, na.rm = TRUE)
+      if (giving > 0) pmin(sum(cluster_soft_credit, na.rm = TRUE) / giving, 1) else 0
+    },
+    years_since_last_gift = if (any(cluster_giving > 0)) {
+      2026L - max(fiscal_year[cluster_giving > 0])
+    } else {
+      6L
+    },
+    viewing_years = sum(total_titles_viewed > 0, na.rm = TRUE),
+    titles_viewed = sum(total_titles_viewed, na.rm = TRUE),
+    genre_year_count = sum(n_genres_viewed, na.rm = TRUE),
+    mean_completion = {
+      viewing_volume <- sum(total_titles_viewed, na.rm = TRUE)
+      if (viewing_volume > 0) {
+        weighted.mean(avg_percent_watched, w = total_titles_viewed, na.rm = TRUE)
+      } else {
+        0
+      }
+    },
+    .groups = "drop"
+  ) |>
+  # Some observed views have no usable completion percentage; represent that as zero.
+  mutate(across(where(is.numeric), ~ if_else(is.finite(.x), .x, 0))) |>
+  filter(total_giving > 0 | titles_viewed > 0)
+
+feature_inventory <- tibble(
+  feature = c(
+    "Total giving", "Giving years", "Payment count", "Years since last gift",
+    "Soft-credit share", "Viewing years", "Titles viewed", "Genre-year count",
+    "Mean completion"
+  ),
+  role = c(
+    "Observed giving value", "Giving consistency", "Giving frequency", "Giving recency",
+    "DAF/matching/organization attribution", "Persistence of Passport engagement",
+    "Engagement volume", "Engagement variety over donor-years", "Viewing depth"
+  )
+)
+
+knitr::kable(feature_inventory, caption = "Features constructed from the shared donor-year frame")
+```
+
+The clustering dataset contains `r comma(nrow(profile_base))` people with observed activity. Dollar amounts and count variables are log-transformed before standardization so rare large gifts and unusually heavy viewing do not determine profiles solely by scale.
+
+```{r}
+# Keep original units in profile_base for interpretation; transform only the model matrix.
+cluster_features <- c(
+  "total_giving", "giving_years", "payment_count", "years_since_last_gift",
+  "soft_credit_share", "viewing_years", "titles_viewed", "genre_year_count",
+  "mean_completion"
+)
+
+model_frame <- profile_base |>
+  mutate(
+    total_giving = log1p(total_giving),
+    payment_count = log1p(payment_count),
+    titles_viewed = log1p(titles_viewed),
+    genre_year_count = log1p(genre_year_count)
+  ) |>
+  select(all_of(cluster_features))
+
+# Hold out 20% of people. Scaling parameters are learned from the training people only.
+set.seed(20261101)
+train_id <- sample(seq_len(nrow(model_frame)), size = floor(0.80 * nrow(model_frame)))
+train_raw <- model_frame[train_id, ]
+test_raw <- model_frame[-train_id, ]
+
+train_mean <- colMeans(train_raw)
+train_sd <- apply(train_raw, 2, sd)
+train_sd[train_sd == 0] <- 1
+train_x <- scale(train_raw, center = train_mean, scale = train_sd)
+test_x <- scale(test_raw, center = train_mean, scale = train_sd)
+
+# Assign a new person to the nearest learned center for holdout evaluation.
+assign_to_centers <- function(x, centers) {
+  squared_distance <- sapply(seq_len(nrow(centers)), function(j) {
+    rowSums(sweep(x, 2, centers[j, ], FUN = "-")^2)
+  })
+  max.col(-squared_distance)
+}
+
+mean_squared_distance <- function(x, centers, assignment) {
+  mean(rowSums((x - centers[assignment, , drop = FALSE])^2))
+}
+
+mean_silhouette <- function(x, assignment, max_n = 1800) {
+  set.seed(20261101)
+  sample_id <- sample(seq_len(nrow(x)), min(max_n, nrow(x)))
+  mean(cluster::silhouette(assignment[sample_id], dist(x[sample_id, ]))[, 3])
+}
+```
+
+```{r}
+# Compare compactness and separation for candidate profile counts.
+candidate_k <- 3:7
+candidate_models <- vector("list", length(candidate_k))
+candidate_results <- vector("list", length(candidate_k))
+
+for (i in seq_along(candidate_k)) {
+  k <- candidate_k[i]
+  set.seed(20261100 + k)
+  fit <- kmeans(train_x, centers = k, nstart = 30, iter.max = 100)
+  test_assignment <- assign_to_centers(test_x, fit$centers)
+
+  candidate_models[[i]] <- fit
+  candidate_results[[i]] <- tibble(
+    k = k,
+    train_mean_sq_distance = fit$tot.withinss / nrow(train_x),
+    test_mean_sq_distance = mean_squared_distance(test_x, fit$centers, test_assignment),
+    train_bss_ratio = fit$betweenss / fit$totss,
+    test_silhouette = mean_silhouette(test_x, test_assignment)
+  )
+}
+
+candidate_results <- bind_rows(candidate_results)
+knitr::kable(
+  candidate_results |>
+    mutate(across(-k, ~ round(.x, 3))),
+  caption = "Holdout diagnostics for candidate k-means profile counts"
+)
+
+ggplot(candidate_results, aes(k, test_mean_sq_distance)) +
+  geom_line(color = "#2C7FB8") +
+  geom_point(size = 2, color = "#2C7FB8") +
+  scale_x_continuous(breaks = candidate_k) +
+  labs(
+    title = "Holdout distance declines as profiles become more granular",
+    x = "Number of profiles (k)", y = "Holdout mean squared distance"
+  )
+
+ggplot(candidate_results, aes(k, test_silhouette)) +
+  geom_line(color = "#D95F02") +
+  geom_point(size = 2, color = "#D95F02") +
+  scale_x_continuous(breaks = candidate_k) +
+  labs(
+    title = "Candidate profile separation on held-out people",
+    x = "Number of profiles (k)", y = "Mean holdout silhouette"
+  )
+```
+
+Four profiles have the strongest broad separation, while five profiles further reduce holdout distance and isolate a distinct soft-credit-supported, higher-value group. We retain five profiles because it meets the project's requested level of granularity and produces five different stewardship approaches; the silhouette result should be interpreted as moderate separation, not proof of five perfectly discrete populations.
+
+```{r}
+selected_k <- 5
+selected_model <- candidate_models[[which(candidate_k == selected_k)]]
+
+# Assign every person to the selected training centers for an interpretable profile table.
+all_x <- scale(model_frame, center = train_mean, scale = train_sd)
+profile_base <- profile_base |>
+  mutate(cluster_id = assign_to_centers(all_x, selected_model$centers))
+
+profile_summary <- profile_base |>
+  group_by(cluster_id) |>
+  summarise(
+    people = n(),
+    median_total_giving = median(total_giving),
+    mean_total_giving = mean(total_giving),
+    mean_giving_years = mean(giving_years),
+    mean_payment_count = mean(payment_count),
+    mean_years_since_last_gift = mean(years_since_last_gift),
+    soft_credit_share = mean(soft_credit_share),
+    mean_viewing_years = mean(viewing_years),
+    median_titles_viewed = median(titles_viewed),
+    mean_completion = mean(mean_completion),
+    .groups = "drop"
+  ) |>
+  mutate(
+    profile = case_when(
+      soft_credit_share > 0.25 ~ "High-value donors",
+      mean_giving_years >= 4 & mean_payment_count >= 35 ~ "High-frequency engaged donors",
+      mean_viewing_years < 0.10 ~ "Lapsed donors",
+      median_total_giving < 40 ~ "Occasional viewer donors", 
+      TRUE ~ "Content-engaged donors" 
+    )
+  )
+
+profile_base <- profile_base |>
+  left_join(profile_summary |> select(cluster_id, profile), by = "cluster_id")
+
+profile_summary <- profile_summary |>
+  select(profile, people, median_total_giving, mean_total_giving, mean_giving_years,
+         mean_payment_count, mean_years_since_last_gift, soft_credit_share,
+         mean_viewing_years, median_titles_viewed, mean_completion) |>
+  arrange(desc(median_total_giving))
+
+knitr::kable(
+  profile_summary |>
+    mutate(
+      across(c(median_total_giving, mean_total_giving), dollar),
+      across(soft_credit_share, percent),
+      across(c(mean_giving_years, mean_payment_count, mean_years_since_last_gift,
+               mean_viewing_years, median_titles_viewed, mean_completion), ~ round(.x, 1))
+    ),
+  caption = "Five donor profiles in original, interpretable units"
+)
+```
+
+```{r}
+# PCA is a two-dimensional display only; k-means uses all nine features.
+pca <- prcomp(all_x)
+set.seed(20261101)
+plot_id <- sample(seq_len(nrow(profile_base)), min(10000, nrow(profile_base)))
+pca_plot <- tibble(
+  PC1 = pca$x[plot_id, 1],
+  PC2 = pca$x[plot_id, 2],
+  profile = profile_base$profile[plot_id]
+)
+
+ggplot(pca_plot, aes(PC1, PC2, color = profile)) +
+  geom_point(alpha = 0.25, size = 0.8) +
+  labs(
+    title = "Five donor profiles in a two-dimensional PCA projection",
+    subtitle = "A 10,000-person random sample; overlap is expected after reducing nine features to two axes",
+    x = "Principal component 1", y = "Principal component 2", color = "Profile"
+  ) +
+  guides(color = guide_legend(nrow = 2, byrow = TRUE)) +
+  theme(
+    legend.position = "bottom",
+    legend.text = element_text(size = 7),
+    legend.title = element_text(size = 8)
+  )
+
+ggplot(profile_summary, aes(reorder(profile, people), people, fill = profile)) +
+  geom_col(show.legend = FALSE) +
+  coord_flip() +
+  scale_y_continuous(labels = comma) +
+  labs(title = "Engagement Profile Sizes", x = NULL, y = "People")
+```
+
+```{r}
+# The ARI compares assignments on a common validation sample after refitting
+# the selected number of profiles on five 75% resamples of the training people.
+adjusted_rand_index <- function(x, y) {
+  tab <- table(x, y)
+  choose_2 <- function(z) z * (z - 1) / 2
+  sum_pairs <- sum(choose_2(tab))
+  row_pairs <- sum(choose_2(rowSums(tab)))
+  col_pairs <- sum(choose_2(colSums(tab)))
+  total_pairs <- choose_2(sum(tab))
+  expected <- row_pairs * col_pairs / total_pairs
+  maximum <- (row_pairs + col_pairs) / 2
+  if (maximum == expected) return(NA_real_)
+  (sum_pairs - expected) / (maximum - expected)
+}
+
+set.seed(20261102)
+validation_id <- sample(seq_len(nrow(train_x)), min(2500, nrow(train_x)))
+reference_assignment <- assign_to_centers(train_x[validation_id, ], selected_model$centers)
+
+stability <- lapply(1:5, function(rep) {
+  set.seed(20261110 + rep)
+  resample_id <- sample(seq_len(nrow(train_x)), floor(0.75 * nrow(train_x)))
+  fit <- kmeans(train_x[resample_id, ], centers = selected_k, nstart = 10, iter.max = 100)
+  assigned <- assign_to_centers(train_x[validation_id, ], fit$centers)
+  tibble(resample = rep, adjusted_rand_index = adjusted_rand_index(reference_assignment, assigned))
+}) |>
+  bind_rows()
+
+knitr::kable(
+  stability |> mutate(adjusted_rand_index = round(adjusted_rand_index, 3)),
+  caption = "Five resample stability checks for the selected solution"
+)
+```
+
+The holdout, silhouette, and resampling checks evaluate different aspects of the selected segmentation. They support using these profiles as descriptive outreach guidance, while recognizing that people near profile boundaries may be assigned differently after resampling.
+
+```{r}
+profile_actions <- tibble(
+  profile = c(
+    "Lapsed donors", "Content-engaged donors",
+    "Occasional viewer donors", "High-frequency engaged donors",
+    "High-value donors"
+  ),
+  suggested_action = c(
+    "Use reactivation outreach focused on the last known giving relationship and a simple renewal ask.",
+    "Use low-cost digital cultivation tied to viewed content before making a larger ask.",
+    "Use tailored program messages with a moderate renewal or upgrade ask.",
+    "Prioritize retention, recurring-gift stewardship, and carefully timed upgrade opportunities.",
+    "Use relationship-led stewardship and verify DAF or matching-gift context before a high-touch ask."
+  )
+)
+
+profile_summary |>
+  select(profile, people) |>
+  left_join(profile_actions, by = "profile")
+```
+
+```{r}
+# Attach each person's descriptive profile to the shared donor-year frame.
+exploratory_donor_year <- exploratory_donor_year |>
+  left_join(profile_base |> select(constituent_id, profile), by = "constituent_id")
+
+exploratory_donor_year |>
+  count(profile, sort = TRUE)
+```
+
+## Donor scores, sanity checks, and export
+
+This section turns the model into a deliverable: a sanity check of the ranked list, a calibration step so the probabilities can be read as probabilities, segment labels, and a CSV for solicitation planning. The data are synthetic, so every score is an illustration of the method, not a fact about PBS donors.
+
+### Sanity check of the ranked list
+
+The first version of this list was topped by the orphan placeholder and the two organization accounts. The checks below fail the render if any of them, or any other implausible row, reaches the final list.
+
+```{r}
+org_ids <- constituents_w_memberships |>
+  filter(`Constituent Type` == "Organization") |>
+  pull(`Constituent ID`) |>
+  as.character()
+
+sanity_checks <- tibble(
+  check = c(
+    "No synthetic (SYN-) IDs in the ranked list",
+    "No Organization-type constituents in the ranked list",
+    "Everyone gave under $1,200 in the base year",
+    "All rows are from the latest fiscal year",
+    "One row per person"
+  ),
+  passed = c(
+    !any(str_detect(final_ranked$constituent_id, "SYN-")),
+    !any(final_ranked$constituent_id %in% org_ids),
+    all(final_ranked$total_giving < 1200),
+    all(final_ranked$fiscal_year == last_data_fy),
+    !any(duplicated(final_ranked$constituent_id))
+  )
+)
+
+sanity_checks
+stopifnot(all(sanity_checks$passed))
+```
+
+A look at what the top of the list is made of:
+
+```{r}
+final_ranked |>
+  slice_head(n = 1000) |>
+  summarise(
+    top_n = n(),
+    share_gave_exactly_600 = mean(total_giving == 600),
+    share_lapsed_major = mean(ever_major_to_date == 1),
+    median_giving_base_year = median(total_giving),
+    distinct_probabilities_top_50 = n_distinct(round(head(p_major_1200, 50), 6))
+  )
+```
+
+Many people share identical giving histories, so the top of the list is a set of tied groups, not individually ranked people. In these synthetic data, a large share of next-year major donors gave exactly $600 the year before, which is a property of how the data were generated.
+
+### Largest predictors
+
+Gain importance from the final Stage 1 model (trained on all years with a known outcome):
+
+```{r}
+extract_fit_parsnip(w_final$fit1) |>
+  vip::vi(type = "gain") |>
+  arrange(desc(Importance)) |>
+  mutate(share = round(Importance / sum(Importance), 3), Importance = round(Importance, 4))
+```
+
+Only giving-history variables carry meaningful weight. Age, gender, campaign and viewing features contribute essentially nothing in this model, and the cultivation flag `selected` a trace.
+
+### Calibration
+
+Training kept only 5% of non-donors, and the prior correction applied earlier is approximate. On the rolling test years the raw probabilities were too low for the highest-risk people. A logistic (Platt) correction is fit on the scores from the test years and applied to the latest-year scores. Because the correction is a monotone transform, it changes the probabilities but not the ranking, so the recall results above are unaffected.
+
+```{r}
+calib_data <- rolling_scored |>
+  transmute(
+    fiscal_year,
+    y = as.integer(target_1200 == "yes"),
+    p = pmin(pmax(p_major_1200, 1e-6), 1 - 1e-6),
+    lp = qlogis(p)
+  )
+
+fit_platt <- function(d) glm(y ~ lp, data = d, family = binomial())
+
+# Check on held-out years: fit on earlier test years, score the next one
+calib_holdout <- map(2022:2025, \(ty) {
+  m <- fit_platt(filter(calib_data, fiscal_year < ty))
+  te <- filter(calib_data, fiscal_year == ty)
+  te |> mutate(p_raw = p, p_cal = predict(m, newdata = te, type = "response"))
+}) |>
+  bind_rows()
+
+logloss <- \(y, p) -mean(y * log(p) + (1 - y) * log(1 - p))
+
+calib_holdout |>
+  summarise(
+    actual_positives = sum(y),
+    expected_raw = sum(p_raw),
+    expected_calibrated = sum(p_cal),
+    logloss_raw = logloss(y, p_raw),
+    logloss_calibrated = logloss(y, p_cal),
+    brier_raw = mean((y - p_raw)^2),
+    brier_calibrated = mean((y - p_cal)^2)
+  )
+```
+
+```{r}
+risk_bin <- \(p) case_when(
+  p >= 0.10 ~ "a: 10% or more",
+  p >= 0.03 ~ "b: 3-10%",
+  p >= 0.005 ~ "c: 0.5-3%",
+  p >= 0.0005 ~ "d: 0.05-0.5%",
+  TRUE ~ "e: under 0.05%"
+)
+
+# Predicted vs actual rate by risk bin, held-out years
+bind_rows(
+  calib_holdout |> mutate(version = "raw", prob = p_raw),
+  calib_holdout |> mutate(version = "calibrated", prob = p_cal)
+) |>
+  mutate(bin = risk_bin(prob)) |>
+  group_by(version, bin) |>
+  summarise(
+    people = n(),
+    predicted = mean(prob),
+    actual = mean(y),
+    positives = sum(y),
+    .groups = "drop"
+  ) |>
+  arrange(version, bin)
+```
+
+The calibrated probabilities are more honest, especially at the top, but they are not a better model: ranking and recall are identical. The curve rests on a few hundred positives, so the highest-risk rates are uncertain.
+
+```{r}
+platt_final <- fit_platt(calib_data)
+
+final_ranked <- final_ranked |>
+  mutate(
+    p_calibrated = predict(
+      platt_final,
+      newdata = tibble(lp = qlogis(pmin(pmax(p_major_1200, 1e-6), 1 - 1e-6))),
+      type = "response"
+    )
+  )
+
+# A monotone correction must not change the ranking
+stopifnot(identical(order(-final_ranked$p_major_1200), order(-final_ranked$p_calibrated)))
+
+final_ranked |>
+  summarise(
+    expected_conversions_raw = sum(p_major_1200),
+    expected_conversions_calibrated = sum(p_calibrated)
+  )
+```
+
+### Donor segments
+
+Segments are defined from payment history as of the latest fiscal year, for every person with giving on record:
+
+- **Current Major Donor:** gave $1,200 or more in the latest year. Not scored; already major donors, handled by stewardship.
+- **Lapsed Major Donor:** gave $1,200 or more in an earlier year, but not in the year before the latest year, and under $1,200 in the latest year.
+- **Potential Lapse - Major Donor in Previous Year:** gave $1,200 or more in the prior year but under $1,200 in the latest year. Kept separate because the lapsed definition above excludes them.
+- **New Non-Major Donor in Current Year:** first gift in the latest year, under $1,200.
+- **Historical Non-Major Donor:** gave before, never $1,200 or more in a year before the latest, and not new.
+
+```{r}
+prior_fy <- last_data_fy - 1L
+
+donor_segments <- exploratory_donor_year |>
+  group_by(constituent_id) |>
+  summarise(
+    giving_latest = sum(total_giving[fiscal_year == last_data_fy]),
+    giving_prior = sum(total_giving[fiscal_year == prior_fy]),
+    major_before_latest = any(total_giving[fiscal_year < last_data_fy] >= 1200),
+    last_major_fy = if (any(total_giving[fiscal_year < last_data_fy] >= 1200)) {
+      max(fiscal_year[fiscal_year < last_data_fy & total_giving >= 1200])
+    } else {
+      NA_integer_
+    },
+    first_gift_fy = if (any(total_giving > 0)) min(fiscal_year[total_giving > 0]) else NA_integer_,
+    years_given = sum(total_giving > 0),
+    cumulative_giving = sum(total_giving),
+    largest_year_giving = max(total_giving),
+    .groups = "drop"
+  ) |>
+  mutate(
+    segment = case_when(
+      giving_latest >= 1200 ~ "Current Major Donor",
+      major_before_latest & giving_prior < 1200 ~ "Lapsed Major Donor",
+      major_before_latest & giving_prior >= 1200 ~ "Potential Lapse - Major Donor in Previous Year",
+      !is.na(first_gift_fy) & first_gift_fy == last_data_fy ~ "New Non-Major Donor in Current Year",
+      is.na(first_gift_fy) ~ "No giving on record",
+      TRUE ~ "Historical Non-Major Donor"
+    )
+  )
+
+donor_segments |>
+  count(segment) |>
+  mutate(share = round(n / sum(n), 4))
+```
+
+### Reach Out Strategy
+
+Each Engagement Profile maps to one proposed outreach approach, which is added to the exported list.
+
+```{r}
+reach_out_map <- tibble(
+  `Engagement Profile` = c(
+    "High-value donors", "High-frequency engaged donors", "Occasional viewer donors",
+    "Lapsed donors", "Content-engaged donors"
+  ),
+  `Reach Out Strategy` = c(
+    "Personalized Major Gift Cultivation",
+    "Encourage Giving Upgrades",
+    "Convert Viewership Into Financial Support",
+    "Re-engage Through Impact-Focused Messaging",
+    "Build Relationships Through Personalized Major Gift Appeals"
+  )
+)
+
+# Every profile produced by the k-means section must have a strategy
+stopifnot(all(profile_base$profile %in% reach_out_map$`Engagement Profile`))
+
+reach_out_map
+```
+
+### Export
+
+The export is a prioritized list for solicitation planning. Each person's `expected_next_year_giving` is the calibrated probability of a $1,200+ gift times `expected_gift_if_major`, the probability-weighted median gift across the gift bands; it counts only major-gift dollars, with other outcomes treated as $0. The list keeps people with at least a 1-in-200 chance (`min_probability`) of giving $1,200 or more next year, sorted by expected next-year giving. Past that point the cumulative share of expected major donors flattens, so adding more people brings little extra.
+
+```{r}
+# Output folder: params$output_dir if set (for example quarto render -P output_dir:/some/folder),
+# otherwise an "outputs" folder next to this notebook
+out_dir <- if (exists("params") && !is.null(params$output_dir)) params$output_dir else "outputs"
+dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+
+min_probability <- 0.005
+
+giving_latest_col <- paste0("giving_fy", last_data_fy)
+giving_prior_col <- paste0("giving_fy", last_data_fy - 1L)
+
+scored_all <- donor_segments |>
+  left_join(
+    final_ranked |> select(constituent_id, p_calibrated, expected_amount_if_major),
+    by = "constituent_id"
+  ) |>
+  left_join(
+    profile_base |> select(constituent_id, `Engagement Profile` = profile),
+    by = "constituent_id"
+  ) |>
+  left_join(reach_out_map, by = "Engagement Profile") |>
+  # Current major donors and people outside the prospect pool are not scored
+  filter(!is.na(p_calibrated))
+
+format_output <- function(d) {
+  d |>
+    arrange(desc(p_calibrated * expected_amount_if_major), desc(p_calibrated)) |>
+    transmute(
+      constituent_id,
+      `Holistic Giving History` = segment,
+      `Engagement Profile`,
+      `Reach Out Strategy`,
+      probability_major_next_year = round(p_calibrated, 5),
+      expected_gift_if_major = round(expected_amount_if_major),
+      expected_next_year_giving = round(p_calibrated * expected_amount_if_major, 2),
+      rank_by_expected_giving = row_number(),
+      !!giving_latest_col := giving_latest,
+      !!giving_prior_col := giving_prior,
+      cumulative_giving,
+      largest_year_giving,
+      years_given,
+      last_major_fy,
+      first_gift_fy
+    )
+}
+
+donor_scores <- scored_all |>
+  filter(p_calibrated >= min_probability) |>
+  format_output()
+
+donor_scores_all_scored <- format_output(scored_all)
+
+stopifnot(
+  !any(str_detect(donor_scores$constituent_id, "SYN-")),
+  !any(duplicated(donor_scores$constituent_id))
+)
+
+# Profiles come from people with giving or viewing activity; anyone without one is left blank
+missing_profile <- sum(is.na(donor_scores$`Engagement Profile`))
+if (missing_profile > 0) message(missing_profile, " people in the list have no Engagement Profile.")
+
+scores_file <- paste0("donor_scores_fy", last_data_fy, ".csv")
+write_csv(donor_scores, file.path(out_dir, scores_file), na = "")
+write_csv(
+  donor_scores_all_scored,
+  file.path(out_dir, paste0("donor_scores_fy", last_data_fy, "_all_scored.csv")),
+  na = ""
+)
+
+writeLines(
+  c(
+    "DATA NOTE: These data are synthetic. Scores illustrate a method and are not facts about PBS donors.",
+    paste0("LIST RULE: Only people with probability_major_next_year >= ", min_probability,
+           " (at least a 1-in-", round(1 / min_probability), " chance of giving $1,200+ in FY", last_data_fy + 1L,
+           ") are included. Sorted by expected_next_year_giving, highest first. ",
+           "Everyone scored is in donor_scores_fy", last_data_fy, "_all_scored.csv."),
+    paste0("probability_major_next_year: probability of giving $1,200+ in FY", last_data_fy + 1L,
+           " for people who gave under $1,200 in FY", last_data_fy, "."),
+    "  Recalibrated with a logistic (Platt) curve fit on 2021-2025 test-year scores.",
+    "expected_gift_if_major: probability-weighted median gift across the gift bands.",
+    "expected_next_year_giving: probability_major_next_year x expected_gift_if_major (major-gift dollars only; other outcomes count as $0).",
+    "rank_by_expected_giving: position in this file.",
+    "Holistic Giving History: donor segment based on payment history.",
+    "Engagement Profile: k-means 5-profile model (giving, frequency, recency, soft-credit share and viewing, FY2021-2026); descriptive context only, not used in ranking.",
+    "Reach Out Strategy: proposed outreach approach for each Engagement Profile (one strategy per profile).",
+    "Current Major Donor rows are not scored and are not in this file.",
+    "Marketing effect columns are not included."
+  ),
+  file.path(out_dir, "README_donor_scores.txt")
+)
+
+donor_scores |>
+  count(`Holistic Giving History`, `Engagement Profile`, `Reach Out Strategy`)
+```
+
+## Results
+
+The supervised pipeline produces a ranked solicitation table (`final_ranked`) for the prospect pool in the latest fiscal year (people giving under $1,200), with the predicted probability of a $1,200+ gift, predicted gift-band probabilities, and expected next-year giving. Probabilities are recalibrated on the rolling test years so they can be read as probabilities; the ranking is unaffected. The scores are exported to a CSV (`donor_scores_fy2026.csv` in the output folder) for planning. It lists people with at least a 1-in-200 chance of giving $1,200+ next year, sorted by expected next-year giving, with a Holistic Giving History (segment), an Engagement Profile and a Reach Out Strategy for each person. Orphan and organization accounts are excluded, and checks in the notebook stop the render if any reach the list.
+
+The model is evaluated against benchmarks a fundraiser could use, not against a majority-class rule. Accuracy is uninformative here because almost everyone gives nothing like $1,200 next year. Instead, the Model Performance section reports what share of future major donors each approach places in the top 1%, 5% and 10% of the list, pooled over five test years, with bootstrap intervals. Read the comparison as a demonstration of the method on synthetic data. In these data the model improves on ranking by last year's giving by a small margin, mostly among lapsed major donors, and ranking by expected giving does not add to ranking by probability alone; those statements describe this synthetic dataset, not PBS donors.
+
+Used together, the two modeling tracks serve different decisions. The supervised model identifies **who to prioritize for outreach** based on likelihood and expected value, while the k-means profiles provide context for **how to tailor outreach** by grouping donors with similar giving, engagement, and response patterns. The profile labels are descriptive segments, not causal effects, and should be used as strategy guidance rather than treatment proof.
+
+The k-means 5-profile model adds segmentation context by grouping constituents into behaviorally distinct profiles using giving, campaign, and viewing features. These profiles are not causal drivers, but they can help tailor messaging and stewardship strategy.
+
+Overall, the modeling outputs are decision-oriented: one output for ranking and expected value, and one output for donor profile interpretation.
+
+## AI Use Disclosure
+
+AI assistance (Posit Assistant) was used to support code organization, section structuring, wording refinement, and consistency checks across the notebook. All modeling decisions, metric interpretation, and final content choices were reviewed and validated by the authors before submission.
+
+## Group members and their contribution
+
+Kayli Thompson: Supervised model tuning and evaluation, final notebook integration.
+
+Jose Reyes Navarro: K-Means Profile model design, interpretation, and visualization.
+
